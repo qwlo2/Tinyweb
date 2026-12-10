@@ -23,6 +23,12 @@
 
 namespace {
 
+std::mutex& ObjectMutex(std::string_view hash) {
+    static std::array<std::mutex, 256> locks;
+    return locks[std::hash<std::string_view>{}(hash.substr(0, 2)) % locks.size()];
+}
+
+
 bool SyncFileData(int fd) {
     int result;
     do {
@@ -32,10 +38,9 @@ bool SyncFileData(int fd) {
     return result == 0;
 }
 
-bool SyncParentDirectory(const std::filesystem::path& file_path) {
-    const std::filesystem::path parent_path = file_path.parent_path();
+bool SyncDirectory(const std::filesystem::path& directory) {
     const int dir_fd = ::open(
-        parent_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dir_fd == -1) {
         return false;
     }
@@ -92,33 +97,22 @@ void UploadFile::file_part_init(){
   ready_write_size = 0;
   fileds = {};
   file_filed = {};
-  if (file_fd >= 0) {
-    const int fd = std::exchange(file_fd, -1);
-    ::close(fd);
-  }
   inited = false;
-  if (hash_ctx_) {
-    EVP_MD_CTX_free(hash_ctx_);
-  }
-  hash_ctx_ = nullptr;
-  if (!temp_path.empty()) {
-    RemoveFileIfExists(temp_path);
-  }
-  temp_path.clear();
-  
+  release_part();
 }
-UploadFile::~UploadFile(){
-  if (file_fd >= 0) {
-     const int fd = std::exchange(file_fd, -1);
-     ::close(fd);
-  }
 
-  if (hash_ctx_) {
-       EVP_MD_CTX_free(hash_ctx_);
-  }
-  if (!temp_path.empty()) {
-     RemoveFileIfExists(temp_path);
-  }
+void UploadFile::release_part() {
+    if (file_fd >= 0) {
+        ::close(std::exchange(file_fd, -1));
+    }
+    EVP_MD_CTX_free(std::exchange(hash_ctx_, nullptr));
+    if (!temp_path.empty() && RemoveFileIfExists(temp_path)) {
+        temp_path.clear();
+    }
+}
+
+UploadFile::~UploadFile() {
+    release_part();
 }
 size_t& UploadFile::get_user_id(){
      return  user_id;
@@ -324,9 +318,12 @@ Upload UploadFile::handle_upload_file(Buffer& readBuff_){
             //   close(file_fd);
               return Upload::UploadError;
            }
-          const auto object = FileRouter::Instance().PrepareObject(hash_hex);
-          if (!object || !rename_file(*object)) {
-              return Upload::UploadError;
+          {
+              std::lock_guard lock(ObjectMutex(hash_hex));
+              const auto object = FileRouter::Instance().PrepareObject(hash_hex);
+              if (!object || !rename_file(*object)) {
+                  return Upload::UploadError;
+              }
           }
           if (has_part) {
              file_part_init();
@@ -396,113 +393,36 @@ Upload UploadFile::handle_upload_file(Buffer& readBuff_){
      return  ost.str();
  }
  bool UploadFile::rename_file(const FileRouter::ObjectLocation& object){
-    const auto& fina_path = object.path;
-    auto close_temp_file = [this]() -> bool {
-        if (file_fd < 0) {
-            return true;
-        }
-        const int fd = std::exchange(file_fd, -1);
-        // Linux 在 close() 返回错误时也已经释放了 fd，不能按原数字重试。
-        return ::close(fd) == 0;
-    };
-
-    auto remove_temp_file = [this]() -> bool {
-        if (temp_path.empty()) {
-            return true;
-        }
-        if (!RemoveFileIfExists(temp_path)) {
-            return false;
-        }
-        temp_path.clear();
-        return true;
-    };
-
-    auto discard_temp_file = [&close_temp_file, &remove_temp_file]() -> bool {
-        const bool close_ok = close_temp_file();
-        const bool remove_ok = remove_temp_file();
-        return close_ok && remove_ok;
-    };
-
-    struct stat final_stat {};
-    int stat_result;
-    do {
-        stat_result = ::lstat(fina_path.c_str(), &final_stat);
-    } while (stat_result == -1 && errno == EINTR);
-
-     //存在
-    if (stat_result == 0) {
-        if (!S_ISREG(final_stat.st_mode)) {
-            discard_temp_file();
-            return false;
-        }
-        if (!discard_temp_file()) {
-            return false;
-        }
-        // 无哈希锁时，这也覆盖另一个请求刚 rename、尚未同步目录的窗口。
-        if (!SyncParentDirectory(fina_path)) {
-            return false;
-        }
-        return add_or_increment_object(object);
-    }
-
-    const int stat_errno = errno;
-    if (stat_errno != ENOENT) {
-        discard_temp_file();
-        errno = stat_errno;
+    const auto& path = object.path;
+    if (object.created_shards &&
+        (!SyncDirectory(FileRouter::Instance().ObjectDir()) ||
+         !SyncDirectory(path.parent_path().parent_path()))) {
         return false;
     }
 
-    // 新对象必须先持久化内容，再对外发布最终路径。
-    //避免了重复文件落盘，但是第一次并发上传由于要先落盘再rename，因此可能重复
-    if (!SyncFileData(file_fd)) {
-        const int sync_errno = errno;
-        discard_temp_file();
-        errno = sync_errno;
+    struct stat status{};
+    if (::lstat(path.c_str(), &status) == 0) {
+        return S_ISREG(status.st_mode) && add_or_increment_object(object, false);
+    }
+    if (errno != ENOENT || !SyncFileData(file_fd) ||
+        ::close(std::exchange(file_fd, -1)) != 0) {
         return false;
     }
-    if (!close_temp_file()) {
-        remove_temp_file();
+    if (::syscall(SYS_renameat2, AT_FDCWD, temp_path.c_str(), AT_FDCWD,
+                  path.c_str(), RENAME_NOREPLACE) != 0) {
         return false;
     }
-
-    const long rename_result = ::syscall(
-        SYS_renameat2,
-        AT_FDCWD,
-        temp_path.c_str(),
-        AT_FDCWD,
-        fina_path.c_str(),
-        RENAME_NOREPLACE);
-    const int rename_errno = errno;
-
-    if (rename_result == -1) {
-        if (rename_errno != EEXIST) {
-            remove_temp_file();
-            errno = rename_errno;
-            return false;
-        }
-
-        // 刷盘期间另一个请求已经发布了相同哈希对象。
-        if (!remove_temp_file() ||
-            ::lstat(fina_path.c_str(), &final_stat) != 0 ||
-            !S_ISREG(final_stat.st_mode) ||
-            !SyncParentDirectory(fina_path)) {
-            return false;
-        }
-        return add_or_increment_object(object);
-    }
-
-    // rename 成功后旧临时路径已经不存在，避免析构时重复清理。
     temp_path.clear();
-    if (!SyncParentDirectory(fina_path)) {
+    if (!SyncDirectory(path.parent_path()) ||
+        !SyncDirectory(FileRouter::Instance().TempDir())) {
+        RemoveFileIfExists(path);
         return false;
     }
-
-    // 无哈希锁时数据库失败不能直接删除最终对象，其他请求可能已经引用它。
-    return add_or_increment_object(object);
+    return add_or_increment_object(object, true);
  }
 
  // 在同一事务中增加物理对象引用，并建立用户逻辑文件记录。
- bool UploadFile::add_or_increment_object(const FileRouter::ObjectLocation& object){
+ bool UploadFile::add_or_increment_object(const FileRouter::ObjectLocation& object, bool published){
     auto mysql_ = SqlConnPool::Instance()->GetConn();
     if (!mysql_ || user_id == static_cast<size_t>(-1)) {
         return false;
@@ -532,6 +452,7 @@ Upload UploadFile::handle_upload_file(Buffer& readBuff_){
         return false;
     }
 
+    const bool inserted = mysql_affected_rows(connection) == 1;
     // 新对象返回自增 ID；重复对象通过 LAST_INSERT_ID(object_id)
     // 返回已有对象的 ID。
     std::uint64_t object_id =
@@ -568,7 +489,13 @@ Upload UploadFile::handle_upload_file(Buffer& readBuff_){
         mysql_stmt_execute(file_stmt) == 0;
     mysql_stmt_close(file_stmt);
 
-    if (!file_ok || mysql_commit(connection) != 0) {
+    if (!file_ok) {
+        if (mysql_rollback(connection) == 0 && published && inserted) {
+            RemoveFileIfExists(object.path);
+        }
+        return false;
+    }
+    if (mysql_commit(connection) != 0) {
         mysql_rollback(connection);
         return false;
     }
@@ -651,6 +578,25 @@ std::optional<std::vector<FileListItem>> UploadFile::list_files(
 
 bool UploadFile::delete_file(std::size_t current_user_id,
                              std::uint64_t requested_file_id) {
+    std::string hash;
+    {
+        auto lookup = SqlConnPool::Instance()->GetConn();
+        const std::string query =
+            "SELECT o.content_hash FROM object o JOIN file f ON f.object_id=o.object_id "
+            "WHERE f.file_id=" + std::to_string(requested_file_id) +
+            " AND f.user_id=" + std::to_string(current_user_id);
+        if (!lookup || mysql_query(lookup.get(), query.c_str()) != 0) {
+            return false;
+        }
+        std::unique_ptr<MYSQL_RES, decltype(&mysql_free_result)> result(
+            mysql_store_result(lookup.get()), mysql_free_result);
+        MYSQL_ROW row = result ? mysql_fetch_row(result.get()) : nullptr;
+        if (!row || !row[0]) {
+            return false;
+        }
+        hash.assign(row[0], mysql_fetch_lengths(result.get())[0]);
+    }
+    std::lock_guard lock(ObjectMutex(hash));
     auto mysql = SqlConnPool::Instance()->GetConn();
     if (!mysql) {
         return false;
@@ -723,7 +669,7 @@ bool UploadFile::delete_file(std::size_t current_user_id,
     }
     const auto object_path = FileRouter::Instance().ResolveObject(
         std::string_view(storage_path_buffer.data(), storage_path_length));
-    if (object_path.empty()) {
+    if (object_path.empty() || object_path.filename() != hash) {
         mysql_rollback(connection);
         return false;
     }

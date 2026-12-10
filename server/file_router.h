@@ -11,6 +11,7 @@ public:
     struct ObjectLocation {
         std::string key;
         std::filesystem::path path;
+        bool created_shards;
     };
 
     static const FileRouter& Instance();
@@ -33,11 +34,8 @@ private:
     FileRouter(const FileRouter&) = delete;
     FileRouter& operator=(const FileRouter&) = delete;
 
-    std::filesystem::path ObjectPath(std::string_view hash, bool create_shards) const;
-
     std::filesystem::path root_;
     std::filesystem::path resources_;
-    std::filesystem::path data_dir_;
     std::filesystem::path temp_dir_;
     std::filesystem::path object_dir_;
     std::filesystem::path log_dir_;

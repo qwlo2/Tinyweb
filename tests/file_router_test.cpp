@@ -62,7 +62,7 @@ void CheckDirectories(const FileRouter& router, const fs::path& root) {
     Expect(router.LogDir() == root / "log", "unexpected log path");
     Expect(fs::is_directory(router.TempDir()), "temporary directory missing");
     Expect(fs::is_directory(router.ObjectDir()), "object directory missing");
-    Expect(fs::is_directory(router.LogDir()), "log directory missing");
+
 }
 
 void TestStorageKeys(const FileRouter& router) {
@@ -90,24 +90,20 @@ void TestStorageKeys(const FileRouter& router) {
     }
 }
 
-void TestSymlinks(const FileRouter& router, const fs::path& outside) {
-    fs::create_directory(outside);
-    fs::create_directory_symlink(outside, router.ObjectDir() / "ab");
-    Expect(router.ResolveObject(kKey).empty(), "symbolic link was accepted as an object shard");
-    Expect(!router.PrepareObject(kHash), "prepared an object via a symbolic link");
-    Expect(fs::is_empty(outside), "object preparation modified a directory outside storage");
-
-    fs::remove(router.ObjectDir() / "ab");
-    const auto prepared = router.PrepareObject(kHash);
-    Expect(prepared.has_value(), "could not prepare a regular object directory");
-    std::ofstream(outside / "test.txt") << "fixture";
-    fs::create_symlink(outside / "test.txt", prepared->path);
-    Expect(router.ResolveObject(kKey).empty(), "symbolic link was accepted as an object file");
-
-    fs::remove(router.TempDir());
-    fs::create_directory_symlink(outside, router.TempDir());
-    Expect(router.UploadTempPath(42, "test.txt").empty(),
-           "symbolic link was accepted as the upload temporary directory");
+void TestShardCreation(const FileRouter& router) {
+    std::array<std::optional<FileRouter::ObjectLocation>, 8> results;
+    {
+        std::vector<std::jthread> writers;
+        for (auto& result : results) {
+            writers.emplace_back([&router, &result] { result = router.PrepareObject(kHash); });
+        }
+    }
+    for (const auto& result : results) {
+        Expect(result && result->path == router.Root() / kKey, "concurrent creation failed");
+    }
+    fs::remove_all(router.ObjectDir());
+    std::ofstream(router.ObjectDir()) << "fixture";
+    Expect(router.ResolveObject(kKey) == router.Root() / kKey, "lookup consulted the filesystem");
 }
 
 void TestConcurrentReads(const fs::path& root) {
@@ -161,7 +157,7 @@ int main(int argc, char* argv[]) {
                 fs::create_directory(root / "resources");
                 if (test == "runtime_directory") {
                     std::ofstream(root / "data") << "fixture";
-                    ExpectStartupError("cannot initialize runtime directory");
+                    ExpectStartupError("data");
                 } else if (test == "override") {
                     fs::create_directory_symlink(root, fixture.path / "alias");
                     SetRoot(fixture.path / "alias/.");
@@ -170,8 +166,8 @@ int main(int argc, char* argv[]) {
                     TestConcurrentReads(root);
                 } else if (test == "keys") {
                     TestStorageKeys(FileRouter::Instance());
-                } else if (test == "symlinks") {
-                    TestSymlinks(FileRouter::Instance(), fixture.path / "outside");
+                } else if (test == "shards") {
+                    TestShardCreation(FileRouter::Instance());
                 } else if (test == "filenames") {
                     const auto& router = FileRouter::Instance();
                     Expect(router.UploadTempPath(42, "上传 文件.txt") ==

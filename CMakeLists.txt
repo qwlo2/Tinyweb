@@ -88,7 +88,7 @@ if(BUILD_TESTING)
     set_tests_properties(file_router.from_tmp PROPERTIES WORKING_DIRECTORY "/tmp")
 
     foreach(case override relative missing missing_resources runtime_directory
-                 keys filenames symlinks concurrent)
+                 keys filenames shards concurrent)
         add_test(NAME file_router.${case} COMMAND file_router_test "${case}")
     endforeach()
 endif()

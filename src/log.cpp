@@ -33,6 +33,7 @@ void Log::init(int level, int maxQueueCapacity) {
 
     std::lock_guard<std::mutex> lock(mutex_);
     path_ = FileRouter::Instance().LogDir();
+    std::filesystem::create_directories(path_);
     FILE* file = OpenLogFile_(day, 0);
     if (!file) {
         throw std::runtime_error("cannot initialize logs in " + path_.string());
@@ -101,7 +102,7 @@ void Log::write(int level, const char* format, ...) {
         local.tm_year + 1900, local.tm_mon + 1, local.tm_mday,
         local.tm_hour, local.tm_min, local.tm_sec, now.tv_usec);
     buff_.HasWritten(prefix);
-    AppendLogLevelTitle_(level_);
+    AppendLogLevelTitle_(level);
 
     va_list args;
     va_start(args, format);

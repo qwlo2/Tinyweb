@@ -28,6 +28,7 @@ enum class MultipartState {
 };
 class UploadFile{
     private:
+        void release_part();
         size_t user_id;
         int file_id;
         size_t writed_size;
@@ -73,7 +74,7 @@ class UploadFile{
        //将文件进行落盘，并决定是新增object还是增加引用数量
        bool rename_file(const FileRouter::ObjectLocation& object);
        //增加object或者引用数量
-        bool add_or_increment_object(const FileRouter::ObjectLocation& object);
+        bool add_or_increment_object(const FileRouter::ObjectLocation& object, bool published);
        std::optional<std::vector<FileListItem>> list_files(std::size_t user_id);
        bool delete_file(std::size_t user_id, std::uint64_t file_id);
 
