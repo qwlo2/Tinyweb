@@ -50,6 +50,8 @@ private:
     //分发clientfd
     void dealconn(int fd,sockaddr_in sa);
     static const int MAX_FD = 65536;
+    static const int MIN_FD = 60000;
+    bool stop_connec=false;
 
     static int SetFdNonblock(int fd);
 
@@ -58,7 +60,6 @@ private:
     int timeoutMS_;  /* 毫秒MS */
     bool isClose_;
     int listenFd_;
-    char* srcDir_;
     int caplicity;
 
     uint32_t listenEvent_;

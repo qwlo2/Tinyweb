@@ -1,10 +1,13 @@
 #include "download.h"
+#include "file_router.h"
 #include "log.h"
 #include "sqlconnpool.h"
+#include <array>
 #include <charconv>
 #include <cstddef>
 #include <ctime>
 #include <fcntl.h>
+#include <memory>
 #include <mysql/field_types.h>
 #include <sys/sendfile.h>
 #include <mysql/mysql.h>
@@ -32,11 +35,9 @@ void Download::parase_filed(std::list<std::string>& list){
  void Download::init(){
          filename={};
           user_id=-1;
-          file_path={};
-          content_hash={};
            file_size=0;
            offset=0; 
-           if (fileFd>0) {
+           if (fileFd>=0) {
               close(fileFd);
            }
            fileFd=-1;
@@ -49,7 +50,7 @@ void Download::parase_filed(std::list<std::string>& list){
             range_valid=false;
  }
   Download::~Download(){
-      if (fileFd>0) {
+      if (fileFd>=0) {
               close(fileFd);
            }
   }
@@ -61,10 +62,11 @@ DownloadResult   Download::openfile(){
      if (!sql ) {
        return DownloadResult::Error;
      }
-       std::string query="SELECT file_size,storage_path,content_hash from object "
+       std::string query="SELECT file_size,storage_path from object "
                          "where object_id=("
                         " SELECT object_id from file where  user_id="+std::to_string(user_id)+" and file_name=?)";
-            auto stmt=mysql_stmt_init(sql.get());
+        std::unique_ptr<MYSQL_STMT, decltype(&mysql_stmt_close)> stmt(
+            mysql_stmt_init(sql.get()), mysql_stmt_close);
         if (!stmt) {
               return DownloadResult::Error;
         }
@@ -79,47 +81,39 @@ DownloadResult   Download::openfile(){
     file_param.length = &file_name_len;
 
          bool file_ok =
-        mysql_stmt_prepare(stmt, query.c_str(),
+        mysql_stmt_prepare(stmt.get(), query.c_str(),
                            static_cast<unsigned long>(query.size())) == 0 &&
-        mysql_stmt_bind_param(stmt, &file_param) == 0 &&
-        mysql_stmt_execute(stmt) == 0;
+        mysql_stmt_bind_param(stmt.get(), &file_param) == 0 &&
+        mysql_stmt_execute(stmt.get()) == 0;
 
         if (!file_ok) {
            return DownloadResult::Error;
          }
-       // auto rel=mysql_stmt_bind_result(MYSQL_STMT *stmt, MYSQL_BIND *bnd)
-     MYSQL_BIND result[3]{};
+     MYSQL_BIND result[2]{};
      std::uint64_t file_size_db = 0;
      
      result[0].buffer_type = MYSQL_TYPE_LONGLONG;
      result[0].buffer = &file_size_db;
      result[0].is_unsigned = true;
 
-     unsigned long pathsize=84;
-     //reserve只代表内存大小，不是元素个数
-     file_path.resize(84);
-     //data/object/ab/cd/storge_path，也就是64+18=82
-     result[1].buffer_type=MYSQL_TYPE_STRING;
-     //result[1].buffer=&file_path;
-    result[1].buffer= const_cast<char*>(file_path.data());
-     result[1].buffer_length=pathsize;
-     result[1].length=&pathsize;
+     std::array<char, 84> storage_key{};
+     unsigned long storage_key_length = 0;
+     result[1].buffer_type = MYSQL_TYPE_STRING;
+     result[1].buffer = storage_key.data();
+     result[1].buffer_length = storage_key.size();
+     result[1].length = &storage_key_length;
 
-    unsigned long hashsize=64;
-    content_hash.resize(64);
-     result[2].buffer_type=MYSQL_TYPE_STRING;
-    // result[2].buffer=&content_hash;
-      result[2].buffer=const_cast<char*>(content_hash.data());
-     result[2].buffer_length=hashsize;
-     result[2].length=&hashsize;
-
-     file_ok=mysql_stmt_bind_result(stmt,result)==0&&
-              mysql_stmt_store_result(stmt)==0&&mysql_stmt_fetch(stmt)==0;
-    
-         mysql_stmt_close(stmt);
-         if (!file_ok) {
-           return DownloadResult::Error;
-         }
+     if (mysql_stmt_bind_result(stmt.get(), result) != 0 ||
+         mysql_stmt_store_result(stmt.get()) != 0 ||
+         mysql_stmt_fetch(stmt.get()) != 0 || storage_key_length > storage_key.size()) {
+         return DownloadResult::Error;
+     }
+     stmt.reset();
+     const auto file_path = FileRouter::Instance().ResolveObject(
+         std::string_view(storage_key.data(), storage_key_length));
+     if (file_path.empty()) {
+         return DownloadResult::Error;
+     }
          //适配range
         file_size =static_cast<size_t>(file_size_db);
        remaining=file_size;
@@ -170,7 +164,7 @@ DownloadResult   Download::openfile(){
             // remaining=range_end==0&&range_start==0?0:range_end-offset+1;
              range_start=offset;
         }
-        fileFd=::open(file_path.c_str(), O_RDONLY);
+        fileFd=::open(file_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
         if (fileFd<0 ) {
            return DownloadResult::Error;
         }

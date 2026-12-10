@@ -1,57 +1,57 @@
 #pragma once
+#include <cstdio>
+#include <filesystem>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
-#include <sys/time.h>
-#include <stdarg.h>           // vastart va_end
-#include <assert.h>
-#include <sys/stat.h>         //mkdir
 #include "blockqueue.h"
 #include "buffer.h"
+
 class Log {
 public:
-    void init(int level, const char* path = "./log", 
-                const char* suffix =".log",
-                int maxQueueCapacity = 1024);
+    void init(int level, int maxQueueCapacity = 1024);
     static Log* Instance();
     static void FlushLogThread();
-    void write(int level, const char *format,...);
+    void write(int level, const char* format, ...);
     void flush();
 
     int GetLevel();
     void SetLevel(int level);
     bool IsOpen() { return isOpen_; }
-    
+
 private:
+    struct LogLine {
+        std::string day;
+        int segment{};
+        std::string text;
+    };
+
     Log();
-    void AppendLogLevelTitle_(int level);
     virtual ~Log();
+    void AppendLogLevelTitle_(int level);
     void AsyncWrite_();
+    FILE* OpenLogFile_(const char* day, int segment) const;
+    void WriteLine_(const char* day, int segment, const char* text);
 
-private:
-    static const int LOG_PATH_LEN = 256;
-    static const int LOG_NAME_LEN = 256;
     static const int MAX_LINES = 50000;
-
-    const char* path_;
-    const char* suffix_;
-
-    int MAX_LINES_;//没有用到（感觉可以在init哪里改一下）
-
-    int lineCount_;
-    int toDay_;//记录当天日期
-
+    std::filesystem::path path_;
+    std::string day_;
+    int lineCount_{0};
+    std::string fileDay_;
+    int fileSegment_{0};
     bool isOpen_{false};
- 
-    Buffer buff_;
-    int level_;//输出级别
-    bool isAsync_;
 
-    FILE* fp_;//日志文件的文件指针
-    std::unique_ptr<BlockDeque<std::string>> deque_; 
+    Buffer buff_;
+    int level_;
+    bool isAsync_{false};
+
+    FILE* fp_{nullptr};
+    std::unique_ptr<BlockDeque<LogLine>> deque_;
     std::unique_ptr<std::thread> writeThread_;
     std::mutex mutex_;
 };
+
 #define LOG_BASE(level, format, ...) \
     do {\
         Log* log = Log::Instance();\

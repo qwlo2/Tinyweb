@@ -51,7 +51,7 @@ public:
 
     ssize_t write(int* saveErrno);
 
-    void Close();
+    void Close(bool reuse = false);
 
     int GetFd() const;
 

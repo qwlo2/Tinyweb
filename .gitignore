@@ -44,3 +44,15 @@ text.cpp
 # Benchmark generated files
 # =========================
 /benchmark/results/
+/benchmark/README.md
+/benchmark/run_upload_soak.py
+/dump.rdb
+/perf-upload.data*
+/build-*/
+README.md
+
+#perf
+nohup.out
+perf-upload-pid.data
+perf.data
+perf.data.old

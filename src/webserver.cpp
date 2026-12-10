@@ -1,6 +1,8 @@
 #include "webserver.h"
 #include "eventLoopPool.h"
 #include "eventloop.h"
+#include "file_router.h"
+#include "httpconn.h"
 #include "log.h"
 
 #include "lsmconnpool.h"
@@ -34,11 +36,9 @@ WebServer::WebServer(
             threadDbnums=connPoolNum;
             sqlport=sqlPort;
             ip=ip_;
-          // 使用绝对路径，避免工作目录的影响
-          srcDir_ = (char*)malloc(256);
-          strcpy(srcDir_, "/home/qiu/Tinyweberever/resources");
+          const auto& resources = FileRouter::Instance().Resources().native();
           HttpConn::userCount=0;
-          HttpConn::srcDir=srcDir_;
+          HttpConn::srcDir=resources.c_str();
 
           static const std::vector<std::string> hotStaticFiles {
               "/index.html",
@@ -67,11 +67,11 @@ WebServer::WebServer(
               "/images/profile-image.my.jpeg",
               "/fonts/fontawesome-webfont.woff2"
           };
-          StaticFileCache::Instance().Preload(srcDir_, hotStaticFiles);
+          StaticFileCache::Instance().Preload(resources, hotStaticFiles);
           //redis的启动
           Session::Intense()->Init("127.0.0.1",6379,threadarNum_);
           if(openLog) {
-             Log::Instance()->init(logLevel, "./log", ".log", logQueSize);
+             Log::Instance()->init(logLevel, logQueSize);
           }
           //Instance()->Init和InitSocket_()都用了log，因此要先
           if (db=="LSM") {
@@ -95,7 +95,6 @@ WebServer::WebServer(
            }
 
         if(openLog){
-       // Log::Instance()->init(logLevel, "./log", ".log", logQueSize);
            if(isClose_) { 
                 LOG_ERROR("========== Server init error!=========="); 
            }
@@ -123,7 +122,6 @@ WebServer::WebServer(
         loop->stop();
         eventpool->stop();
 
-        free(srcDir_);
         if (db=="LSM") {
           lsmconnpool::Instance()->ClosePool();
         }else {
@@ -252,6 +250,24 @@ void WebServer::InitEventMode_(int trigMode){
       HttpConn::isET=(connEvent_&EPOLLET);
 }
 void WebServer::dealconn(int fd,sockaddr_in sa){
+   auto count=HttpConn::userCount.fetch_add(1);
+   if (stop_connec && count <= MIN_FD) {
+       stop_connec = false;
+   }
+         if(count>=MAX_FD||stop_connec){
+                int ret=send(fd,"Server busy!",sizeof("Server busy!")-1,0);
+               if(ret<0){
+                LOG_WARN("error to client[%d] error!", fd);
+              }
+                // httpcoon[fd]->Close();
+                close(fd);
+                HttpConn::userCount.fetch_sub(1);
+                //SendError_(fd, "Server busy!");
+                  LOG_WARN("Client is full");
+                  stop_connec=true;
+                  return;
+        }//所以临界的删去
+
     auto& subractor=eventpool->nextloop();
     subractor->pushtask([subractor,fd,sa](){
             subractor->addclient(fd, sa);

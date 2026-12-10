@@ -12,8 +12,6 @@ class Download{
    private:
          std::string filename;
          size_t user_id;
-         std::string file_path;
-        std::string content_hash;
          size_t  file_size;
 
          std::string range_header{""};//实现range

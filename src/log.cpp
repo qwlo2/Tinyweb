@@ -1,122 +1,138 @@
 #include "log.h"
-Log::Log(){
-     lineCount_ = 0;
-    isAsync_ = false;
-    writeThread_ = nullptr;
-    deque_ = nullptr;
-    toDay_ = 0;
-    fp_ = nullptr;
-   // isOpen_=true;
-}
- Log::~Log(){
-    if(writeThread_&&writeThread_->joinable()){
+#include "file_router.h"
+#include <cerrno>
+#include <cstdarg>
+#include <ctime>
+#include <fcntl.h>
+#include <stdexcept>
+#include <system_error>
+#include <sys/time.h>
+#include <unistd.h>
+
+Log::Log() = default;
+
+Log::~Log() {
+    if (writeThread_ && writeThread_->joinable()) {
         while (!deque_->empty()) {
             deque_->flush();
         }
-         deque_->Close();
-         writeThread_->join();
+        deque_->Close();
+        writeThread_->join();
     }
-    if(fp_){
-         std::lock_guard<std::mutex> lock(mutex_);
-        flush();
-        fclose(fp_);
+    if (fp_) {
+        std::fclose(fp_);
     }
-
- }
-void Log::init(int level=1, const char* path , 
-                const char* suffix ,
-                int maxQueueCapacity ){
-        level_=level;
-        isOpen_=true;
-        if(maxQueueCapacity>0){
-            if(!deque_){
-            isAsync_=true;
-            deque_=std::make_unique<BlockDeque<std::string>>(maxQueueCapacity);
-            writeThread_=std::make_unique<std::thread>(FlushLogThread);//一次分配
-            }
-        }
-
-        lineCount_=0;
-        time_t time=::time(nullptr);
-        tm *systime=localtime(&time);//内部是静态缓存，多线程不安全，但这里只有log、
-         tm t=*systime;
-        path_=path;
-        suffix_=suffix;
-        char fileName[LOG_NAME_LEN]={0};
-         snprintf(fileName, LOG_NAME_LEN - 1, "%s/%04d_%02d_%02d%s", 
-            path_, t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, suffix_);
-         //year从1900，mon从0开始计数，将格式化后的字符串写入指定缓冲区
-        toDay_=t.tm_mday;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if(fp_){
-                flush();
-                fclose(fp_);//先刷新缓存区在关闭
-            }
-            fp_=fopen(fileName,"a");
-            if(fp_==nullptr){
-                //filename不存在
-            mkdir(path,0777);//0777所以都可以读写
-            fp_=fopen(fileName,"a");
-            }
-            assert(fp_ != nullptr);
-        }
-    }
-void Log::write(int level, const char *format,...){//可变参数函数,format代表最后应该固定参数，此时有int和const char*2个固定参数（命名为format是习惯）
-      timeval time={0,0};
-      gettimeofday(&time,nullptr);//与time相比，多了微秒，适用于高性能
-      time_t tsec=time.tv_sec;
-      tm* systime=localtime(&tsec);
-      tm t=*systime;
-       va_list vaList;
-        if(toDay_!=t.tm_mday||(lineCount_&&(lineCount_%MAX_LINES==0))){//第一个lineCount_是为了防止为0时
-            std::unique_lock<std::mutex> lock(mutex_);//获取最新值
-               lock.unlock();
-               char Filename[LOG_NAME_LEN]={0};
-               char tail[36]={0};
-               snprintf(tail, 36, "%04d_%02d_%02d", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
-               //不同天
-               if(toDay_!=t.tm_mday){
-                   snprintf(Filename,LOG_PATH_LEN-72,"%s%s%s",path_,tail,suffix_);
-                   toDay_=t.tm_mday;
-                   lineCount_=0;
-               }
-               //同天满文件
-               else {
-                   snprintf(Filename, LOG_NAME_LEN,"%s%s-%d%s",path_,tail,lineCount_/MAX_LINES,suffix_ );
-               }
-                lock.lock();
-                    flush();
-                   fclose(fp_);
-                   fp_=fopen(Filename,"a");
-                   assert(fp_ != nullptr);
-        } 
-     {
-          std::unique_lock<std::mutex> lock(mutex_);
-          lineCount_++;
-           int n = snprintf(buff_.BeginWrite(), 128, "%d-%02d-%02d %02d:%02d:%02d.%06ld ",
-                    t.tm_year + 1900, t.tm_mon + 1, t.tm_mday,
-                    t.tm_hour, t.tm_min, t.tm_sec, time.tv_usec);
-            buff_.HasWritten(n);
-            AppendLogLevelTitle_(level_);
-            va_start(vaList,format);
-            int m =vsnprintf(buff_.BeginWrite(),buff_.WritableBytes(),format, vaList);
-            va_end(vaList);
-            buff_.HasWritten(m);
-            buff_.Append("\n\0", 2);
-            //线程，异步
-            if(isAsync_&&deque_&&!deque_->full()){
-                deque_->push_back(buff_.RetrieveAllToStr());
-          
-            }
-            //同步
-            else {
-               fputs(buff_.Peek(),fp_);
-            }
-            buff_.RetrieveAll();
-     }
-
 }
+
+void Log::init(int level, int maxQueueCapacity) {
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+    ::localtime_r(&now, &local);
+    char day[16]{};
+    std::strftime(day, sizeof(day), "%Y_%m_%d", &local);
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    path_ = FileRouter::Instance().LogDir();
+    FILE* file = OpenLogFile_(day, 0);
+    if (!file) {
+        throw std::runtime_error("cannot initialize logs in " + path_.string());
+    }
+    if (fp_) {
+        std::fclose(fp_);
+    }
+    fp_ = file;
+    level_ = level;
+    day_ = day;
+    lineCount_ = 0;
+    fileDay_ = day;
+    fileSegment_ = 0;
+    if (maxQueueCapacity > 0 && !deque_) {
+        deque_ = std::make_unique<BlockDeque<LogLine>>(maxQueueCapacity);
+        writeThread_ = std::make_unique<std::thread>(FlushLogThread);
+        isAsync_ = true;
+    }
+    isOpen_ = true;
+}
+
+FILE* Log::OpenLogFile_(const char* day, int segment) const {
+    std::string name(day);
+    if (segment > 0) {
+        name += "-" + std::to_string(segment);
+    }
+    const auto path = path_ / (name + ".log");
+    const int fd = ::open(path.c_str(), O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0666);
+    if (fd >= 0) {
+        if (FILE* file = ::fdopen(fd, "a")) {
+            return file;
+        }
+        const int error = errno;
+        ::close(fd);
+        errno = error;
+    }
+    const auto error = std::error_code(errno, std::generic_category());
+    std::fprintf(stderr, "Cannot open log file %s: %s\n", path.c_str(), error.message().c_str());
+    return nullptr;
+}
+
+void Log::WriteLine_(const char* day, int segment, const char* text) {
+    if (fileDay_ != day || fileSegment_ != segment) {
+        FILE* file = OpenLogFile_(day, segment);
+        if (!file) {
+            return;
+        }
+        std::fclose(fp_);
+        fp_ = file;
+        fileDay_ = day;
+        fileSegment_ = segment;
+    }
+    std::fputs(text, fp_);
+}
+
+void Log::write(int level, const char* format, ...) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    timeval now{};
+    ::gettimeofday(&now, nullptr);
+    std::tm local{};
+    ::localtime_r(&now.tv_sec, &local);
+    char day[16]{};
+    std::strftime(day, sizeof(day), "%Y_%m_%d", &local);
+
+    const int prefix = std::snprintf(buff_.BeginWrite(), 128, "%d-%02d-%02d %02d:%02d:%02d.%06ld ",
+        local.tm_year + 1900, local.tm_mon + 1, local.tm_mday,
+        local.tm_hour, local.tm_min, local.tm_sec, now.tv_usec);
+    buff_.HasWritten(prefix);
+    AppendLogLevelTitle_(level_);
+
+    va_list args;
+    va_start(args, format);
+    const int length = std::vsnprintf(buff_.BeginWrite(), buff_.WritableBytes(), format, args);
+    va_end(args);
+    if (length < 0) {
+        buff_.RetrieveAll();
+        return;
+    }
+    if (static_cast<std::size_t>(length) >= buff_.WritableBytes()) {
+        buff_.EnsureWriteable(static_cast<std::size_t>(length) + 1);
+        va_start(args, format);
+        std::vsnprintf(buff_.BeginWrite(), buff_.WritableBytes(), format, args);
+        va_end(args);
+    }
+    buff_.HasWritten(length);
+    buff_.Append("\n\0", 2);
+
+    if (day_ != day) {
+        day_ = day;
+        lineCount_ = 0;
+    }
+    const int segment = lineCount_++ / MAX_LINES;
+    if (isAsync_ && !deque_->full()) {
+        deque_->push_back(LogLine{day, segment, buff_.RetrieveAllToStr()});
+    } else {
+        WriteLine_(day, segment, buff_.Peek());
+    }
+    buff_.RetrieveAll();
+}
+
 void Log::AppendLogLevelTitle_(int level){
     switch (level) {
       case 0:
@@ -144,29 +160,28 @@ void Log::AppendLogLevelTitle_(int level){
 void Log::FlushLogThread(){
       Log::Instance()->AsyncWrite_();
 }
-void Log::flush(){
-     if(isAsync_){
-            deque_->flush();
-           }
-    fflush(fp_);
+void Log::flush() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (isAsync_) {
+        deque_->flush();
+    }
+    std::fflush(fp_);
 }
 
-int Log:: GetLevel(){
+int Log::GetLevel() {
     std::lock_guard<std::mutex> lock(mutex_);
     return level_;
 }
-void Log::SetLevel(int level){
+
+void Log::SetLevel(int level) {
     std::lock_guard<std::mutex> lock(mutex_);
-    level_=level;
-   
+    level_ = level;
 }
 
-void Log::AsyncWrite_(){
-    std::string str="";
-    //一直返回true，除close
-    while (deque_->pop(str)) {
-          std::lock_guard<std::mutex> locker(mutex_);
-          fputs(str.c_str(),fp_);
+void Log::AsyncWrite_() {
+    LogLine line;
+    while (deque_->pop(line)) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        WriteLine_(line.day.c_str(), line.segment, line.text.c_str());
     }
-    //log的thread是消费者
 }

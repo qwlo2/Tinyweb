@@ -28,49 +28,67 @@
 cmake_minimum_required(VERSION 3.10)
 project(Tinywebserver)
 
-find_package(OpenSSL REQUIRED)
-
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-file(GLOB SRC_LIST
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp"
+option(TINYWEB_BUILD_SERVER "Build the Tinyweb HTTP server" ON)
+
+set(FILE_ROUTER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/file_router.cpp")
+add_library(tinyweb_file_router STATIC "${FILE_ROUTER_SOURCE}")
+target_include_directories(tinyweb_file_router PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/server")
+target_compile_definitions(tinyweb_file_router PRIVATE
+    TINYWEB_PROJECT_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
 )
 
-message(STATUS "CMAKE_CURRENT_SOURCE_DIR = ${CMAKE_CURRENT_SOURCE_DIR}")
-message(STATUS "SRC_LIST = ${SRC_LIST}")
+if(TINYWEB_BUILD_SERVER)
+    find_package(OpenSSL REQUIRED)
 
-if(NOT SRC_LIST)
-    message(FATAL_ERROR "No source files found in ${CMAKE_CURRENT_SOURCE_DIR}/src")
+    file(GLOB SRC_LIST "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
+    list(REMOVE_ITEM SRC_LIST "${FILE_ROUTER_SOURCE}")
+    add_executable(Tinywebserver ${SRC_LIST})
+
+    target_include_directories(Tinywebserver PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/buffer
+        ${CMAKE_CURRENT_SOURCE_DIR}/log
+        ${CMAKE_CURRENT_SOURCE_DIR}/Pool
+        ${CMAKE_CURRENT_SOURCE_DIR}/server
+        ${CMAKE_CURRENT_SOURCE_DIR}/http
+        ${CMAKE_CURRENT_SOURCE_DIR}/timer
+    )
+
+    target_link_libraries(Tinywebserver PRIVATE
+        tinyweb_file_router
+        pthread
+        mysqlclient
+        argon2
+        hiredis
+        OpenSSL::Crypto
+    )
 endif()
 
-add_executable(Tinywebserver ${SRC_LIST}
-    src/Auth.cpp
-    http/upload.h
-    src/upload.cpp
-    server/session.h
-    src/session.cpp
-    http/download.h
-    src/download.cpp
-    http/file_shared.h
-    src/file_shared.cpp)
+include(CTest)
+if(BUILD_TESTING)
+    find_package(Threads REQUIRED)
+    add_executable(file_router_test tests/file_router_test.cpp)
+    target_link_libraries(file_router_test PRIVATE tinyweb_file_router Threads::Threads)
 
-target_include_directories(Tinywebserver PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/buffer
-    ${CMAKE_CURRENT_SOURCE_DIR}/log
-    ${CMAKE_CURRENT_SOURCE_DIR}/Pool
-    ${CMAKE_CURRENT_SOURCE_DIR}/server
-    ${CMAKE_CURRENT_SOURCE_DIR}/http
-    ${CMAKE_CURRENT_SOURCE_DIR}/timer
-)
+    add_test(NAME file_router.default
+        COMMAND file_router_test default "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME file_router.from_source
+        COMMAND file_router_test default "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME file_router.from_tmp
+        COMMAND file_router_test default "${CMAKE_CURRENT_SOURCE_DIR}")
+    set_tests_properties(file_router.default file_router.from_source file_router.from_tmp
+        PROPERTIES ENVIRONMENT "TINYWEB_ROOT=")
+    set_tests_properties(file_router.from_source
+        PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+    set_tests_properties(file_router.from_tmp PROPERTIES WORKING_DIRECTORY "/tmp")
 
-target_link_libraries(Tinywebserver PRIVATE
-    pthread
-    mysqlclient
-    argon2
-    hiredis
-    OpenSSL::Crypto
-)
+    foreach(case override relative missing missing_resources runtime_directory
+                 keys filenames symlinks concurrent)
+        add_test(NAME file_router.${case} COMMAND file_router_test "${case}")
+    endforeach()
+endif()

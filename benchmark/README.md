@@ -2,6 +2,8 @@
 
 `run_benchmark.py` 使用 Python 标准库编排测试：功能门禁和并发上传调用系统 `curl`，静态页面、登录态文件列表和文件下载调用 `wrk --latency`。脚本不会修改服务器源码、接口或数据库结构，也不会把静态页面 QPS 描述成整个云盘业务 QPS。
 
+`run_upload_soak.py` 用固定并发持续上传，适合观察长时间运行时的吞吐、延迟、错误率、CPU 和 RSS 趋势。它与短时矩阵压测分开，避免把一次上传批次误当成耐久测试。
+
 ## 依赖与准备
 
 Ubuntu 安装依赖：
@@ -58,6 +60,65 @@ python3 benchmark/run_benchmark.py \
 `--threads` 是 wrk 的线程上限；当某组连接数小于该值时，脚本自动使用连接数作为线程数，避免例如单连接下载因线程数大于连接数而被 wrk 拒绝。CPU 百分比来自指定服务进程的 `/proc` 采样，可能因多核并行而高于 100%。
 
 可按需使用 `--skip-auth`、`--skip-upload` 或 `--skip-download` 缩小范围。跳过业务场景或使用 smoke 模式时，报告不会生成可用于简历的候选描述。
+
+## 长时间上传耐久测试
+
+脚本要求 Tinyweb 已经启动，并优先使用现有网页测试账号。密码仍只从环境变量读取：
+
+```bash
+export TINYW_BENCHMARK_PASSWORD='测试账号密码'
+```
+
+建议先进行 10 分钟试跑：
+
+```bash
+python3 benchmark/run_upload_soak.py \
+  --base-url http://127.0.0.1:1316 \
+  --username benchmark_user \
+  --password-env TINYW_BENCHMARK_PASSWORD \
+  --server-pid "$(pgrep -n Tinywebserver)" \
+  --duration 10m \
+  --concurrency 4 \
+  --file-size-mib 100 \
+  --report-interval 10 \
+  --cleanup
+```
+
+门禁和短时试跑稳定后，再执行例如 2 小时、16 并发的耐久测试：
+
+```bash
+python3 benchmark/run_upload_soak.py \
+  --base-url http://127.0.0.1:1316 \
+  --username benchmark_user \
+  --password-env TINYW_BENCHMARK_PASSWORD \
+  --server-pid "$(pgrep -n Tinywebserver)" \
+  --duration 2h \
+  --concurrency 16 \
+  --file-size-mib 100 \
+  --failure-limit 100 \
+  --cleanup
+```
+
+持续时间支持纯秒数以及 `30s`、`10m`、`2h`。也可以通过 `--source-file /tmp/test.bin` 复用已有文件，通过 `--max-requests` 设置请求硬上限。登录失败时，只有显式指定 `--register-if-missing` 才会注册本轮专用账号。
+
+每个上传使用唯一的 `benchmark_soak_<本轮ID>_` 文件名，但默认内容相同。这会持续覆盖网络接收、multipart 流式解析、临时文件写入、SHA-256 和数据库元数据路径；如果服务端启用了内容去重，物理对象存储增长量会小于逻辑上传总量。
+
+默认不删除服务器上的测试文件。指定 `--cleanup` 后，脚本只删除本轮前缀匹配的文件；超长测试可能产生很大的文件列表，使结束清理耗时较长。按 `Ctrl+C` 会停止调度新请求，等待在途上传完成并输出已有结果。
+
+每轮结果写入：
+
+```text
+benchmark/results/upload_soak/<时间戳>/
+├── environment.json
+├── summary.json
+├── report.md
+├── progress.csv
+├── resources.csv
+├── created_files.txt
+└── failures.jsonl
+```
+
+`progress.csv` 提供每个报告周期的请求率、吞吐和延迟，`resources.csv` 提供服务进程所有线程合计 CPU 与 RSS 时间序列。全局 P50/P95/P99 使用有界 reservoir 样本，持续时间很长、请求数超过样本上限时属于近似值。
 
 ## 正确性门禁
 

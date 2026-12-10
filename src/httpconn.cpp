@@ -146,7 +146,7 @@ HttpConn::~HttpConn(){
 //因为要fd复用，因此单独一个init函数
 void HttpConn::init(int sockFd, const sockaddr_in& addr){
     assert(sockFd>0);
-    userCount++;
+    //userCount++;
        fd_=sockFd;
        addr_=addr;
        //释放扩展的缓冲区大小
@@ -167,12 +167,16 @@ void HttpConn::init(int sockFd, const sockaddr_in& addr){
 }
 
 
-void HttpConn::Close(){
+void HttpConn::Close(bool reuse){
 
         if(isClose_){
             return;
         }
         response_.UnmapFile();
+        if (reuse) {
+            file.init();
+            d_file.init();
+        }
         isClose_=true;
         userCount--;
        // oldFd=fd_;

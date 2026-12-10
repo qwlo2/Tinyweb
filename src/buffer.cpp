@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstddef>
+#include <cstring>
 #include <string>
 #include <sys/types.h>
 #include <sys/uio.h>
@@ -170,27 +171,35 @@ void Buffer::adjust_pos(){
          assert(save == ReadableBytes());
 }
 std::string::size_type Buffer::find(const std::string& target){
-     //find_first_of找的是参数的第一个字符匹配的位置而不是整个string，适合单个
-     //find是string，内部大部分表示kmp，一般是暴力
-     if (target.empty()) {
+    if (target.empty()) {
         return 0;
     }
 
-    const char* begin = Peek();
-    const char* end = BeginWriteConst();
-
-    const char* pos = std::search(
-        begin,
-        end,
-        target.begin(),
-        target.end()
-    );
-
-    if (pos == end) {
+    const size_t readable = ReadableBytes();
+    const size_t target_size = target.size();
+    if (readable < target_size) {
         return std::string::npos;
     }
 
-    return static_cast<size_t>(pos - begin);
+    const char* const begin = Peek();
+    const char* current = begin;
+    // 只搜索剩余空间足以容纳完整目标的起点，避免 memcmp 越界。
+    const char* const candidate_end = begin + readable - target_size + 1;
+    while (current < candidate_end) {
+        const char* candidate = static_cast<const char*>(std::memchr(
+            current,
+            static_cast<unsigned char>(target.front()),
+            static_cast<size_t>(candidate_end - current)
+        ));
+        if (candidate == nullptr) {
+            return std::string::npos;
+        }
+        if (std::memcmp(candidate, target.data(), target_size) == 0) {
+            return static_cast<size_t>(candidate - begin);
+        }
+        current = candidate + 1;
+    }
+    return std::string::npos;
 }
 std::string::size_type Buffer::find(const char* target,int len){
     if (!target) {

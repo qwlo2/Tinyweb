@@ -174,6 +174,7 @@ Tinyweb/
 │   ├── tmp/             # 上传临时文件
 │   └── object/          # 内容寻址物理对象
 ├── docs/                # 协议与实现说明
+├── tests/               # FileRouter 独立测试
 ├── webbench-1.5/        # Web 压测工具
 └── CMakeLists.txt
 
@@ -231,45 +232,63 @@ share
 
 3. 修改本地配置
 
-当前分支仍包含与开发机环境绑定的配置，运行前应检查：
-
-src/main.cpp
-src/webserver.cpp
-
-重点修改：
-
-WebServer 监听端口；
-
-MySQL IP、端口、用户名、密码、数据库名；
-
-Redis 地址/端口；
-
-resources/ 静态资源目录。
-
-当前 webserver.cpp 中静态资源路径使用了开发机绝对路径。克隆到其他机器后必须改为你自己的 resources 路径，否则静态页面无法正常加载。
+运行前在 `src/main.cpp` 和 `src/webserver.cpp` 核对监听端口、MySQL 连接参数及 Redis 地址和端口。
 
 4. Release 编译
 
-性能测试建议使用 Release：
-
+```bash
 cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release
 cmake --build build-release -j"$(nproc)"
-
-生成：
-
-build-release/Tinywebserver
+ctest --test-dir build-release --output-on-failure
+```
 
 5. 运行
 
-建议从项目根目录启动：
+服务器默认监听 1316 端口。以下示例可以任选一种，`repo` 填写实际仓库路径。
 
+```bash
+repo="/path/to/Tinyweb"
+
+# 从项目根目录启动
+cd "$repo"
 ./build-release/Tinywebserver
 
-当前 main.cpp 的服务监听端口为 1316，若未修改配置，可通过：
+# 从构建目录启动
+cd "$repo/build-release"
+./Tinywebserver
 
-http://<server-ip>:1316/
+# 从其他工作目录启动
+cd /tmp
+"$repo/build-release/Tinywebserver"
 
-访问。
+# 使用另一个项目根目录，目录名可以包含空格和中文
+TINYWEB_ROOT="/srv/云盘 部署" "$repo/build-release/Tinywebserver"
+```
+
+### 文件路由与迁移
+
+`FileRouter` 在启动时解析并规范化项目根目录。优先使用非空的 `TINYWEB_ROOT`，否则使用 CMake 注入的源码根目录 `TINYWEB_PROJECT_ROOT`。根目录必须为绝对路径，且需要包含现有的 `resources/` 目录。运行目录在启动时创建，配置错误会使进程报告原因并退出。
+
+| 根目录下的路径 | 用途 |
+| --- | --- |
+| `resources/` | HTTP 静态文件及缓存预加载 |
+| `data/tmp/` | 尚未完成的上传临时文件 |
+| `data/object/` | 按 SHA-256 分片的物理文件 |
+| `log/` | 启用日志后生成的日志文件，按日期和行数滚动 |
+
+数据库的 `object.storage_path` 保存相对键 `data/object/ab/cd/<sha256>`，其中两层分片来自 64 位小写十六进制哈希的前四个字符。文件操作解析为 `<项目根目录>/data/object/ab/cd/<sha256>`。分享下载复用普通下载的解析流程。
+
+迁移时先备份数据库和物理对象，核对存储键、分片和内容哈希。将 `resources/` 及 `data/object/` 复制到新的根目录，保留分片结构，再通过 `TINYWEB_ROOT` 启动已有二进制。符合上述格式的历史记录可以直接使用。旧版若曾在不同工作目录生成多套 `data/object/`，请核对各份备份后手动归并。历史绝对路径和其他非标准存储键需单独核对。运行目录及对象分片使用由服务账号管理的真实目录。
+
+### 单独测试文件路由
+
+关闭服务器构建后，可以独立编译并测试 FileRouter，无需安装 MySQL、Redis 或 OpenSSL 的开发库。
+
+```bash
+cmake -S . -B build-router -DTINYWEB_BUILD_SERVER=OFF
+cmake --build build-router --target file_router_test
+ctest --test-dir build-router --output-on-failure
+```
 
 HTTP Range 示例
 
@@ -311,7 +330,7 @@ Redis Session/分享授权设置过期时间；
    -> sendfile / Range 下载
    -> 分享创建 / 验证 / 下载 / 取消
 
-当前仍建议继续完善工程化配置，例如将数据库、Redis、静态资源目录等硬编码参数迁移到配置文件或环境变量，并补充数据库初始化脚本与自动化测试。
+数据库初始化仍需按业务代码使用的表结构自行准备。
 
 License
 

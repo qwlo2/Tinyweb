@@ -10,6 +10,7 @@
 #include "upload.h"
 
 #include <asm-generic/errno.h>
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <fcntl.h>
@@ -148,7 +149,12 @@ void eventloop::closeconn(int fd){
          return;
      }
      ep->DleFd(fd);
-     it->second->Close();
+     const bool reuse = it->second.use_count() == 1;
+     it->second->Close(reuse);
+     if (!reuse) {
+         // 让仍持有连接的工作线程在退出时释放上传临时文件。
+         httpcoon.erase(it);
+     }
 }
 //处理登录和注册
 void eventloop::handleAuth(int fd,const std::shared_ptr<HttpConn> conn){
@@ -565,6 +571,7 @@ bool eventloop::initsock(){
     auto it = httpcoon.find(fd);
     //无论时新fd，或者复用，或者旧连接被使用，都删除定时器
        timer->del_(fd);
+
     // map 自己持有一个引用；use_count == 1 说明没有异步任务持有它
     if (it != httpcoon.end() && it->second.use_count() == 1) {
         conn = it->second;
@@ -575,16 +582,6 @@ bool eventloop::initsock(){
         httpcoon[fd] = conn;
         //fd第一次被分发或者旧连接被使用
     }
-        if(HttpConn::userCount>MAX_FD){
-                int ret=send(fd,"Server busy!",sizeof("Server busy!"),0);
-               if(ret<0){
-                LOG_WARN("error to client[%d] error!", fd);
-              }
-                httpcoon[fd]->Close();
-                //SendError_(fd, "Server busy!");
-                  LOG_WARN("Client is full");
-                  return;
-        }//所以临界的删去
         if (timeoutMS>0) {
             //timer_->add(fd,timeoutMS_,std::bind(&WebServer::CloseConn_,this,&httpcoon[fd]));
            std::weak_ptr<HttpConn> weakConn = conn;

@@ -1,6 +1,7 @@
 #pragma  once
 
 #include "buffer.h"
+#include "file_router.h"
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -70,9 +71,9 @@ class UploadFile{
        std::string ToHex( const unsigned char* digest,unsigned int length); 
 
        //将文件进行落盘，并决定是新增object还是增加引用数量
-       bool rename_file(std::filesystem::path& fina_path);
+       bool rename_file(const FileRouter::ObjectLocation& object);
        //增加object或者引用数量
-        bool add_or_increment_object(std::filesystem::path& fina_path);
+        bool add_or_increment_object(const FileRouter::ObjectLocation& object);
        std::optional<std::vector<FileListItem>> list_files(std::size_t user_id);
        bool delete_file(std::size_t user_id, std::uint64_t file_id);
 
