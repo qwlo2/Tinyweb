@@ -1,4 +1,5 @@
 #include "upload.h"
+#include "log.h"
 #include "buffer.h"
 #include "sqlconnpool.h"
 #include <algorithm>
@@ -6,6 +7,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <fcntl.h>
 #include <filesystem>
 #include <iomanip>
@@ -25,7 +27,8 @@ namespace {
 
 std::mutex& ObjectMutex(std::string_view hash) {
     static std::array<std::mutex, 256> locks;
-    return locks[std::hash<std::string_view>{}(hash.substr(0, 2)) % locks.size()];
+    const auto digit = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; };
+    return locks[16 * digit(hash[0]) + digit(hash[1])];
 }
 
 
@@ -57,6 +60,14 @@ bool SyncDirectory(const std::filesystem::path& directory) {
         return false;
     }
     return close_result == 0;
+}
+
+void LogCleanupError(const char* operation, const std::filesystem::path& path, int error) {
+    if (Log::Instance()->IsOpen()) {
+        LOG_ERROR("%s: %s, errno=%d", operation, path.c_str(), error);
+    } else {
+        std::fprintf(stderr, "%s: %s, errno=%d\n", operation, path.c_str(), error);
+    }
 }
 
 bool RemoveFileIfExists(const std::filesystem::path& path) {
@@ -101,14 +112,20 @@ void UploadFile::file_part_init(){
   release_part();
 }
 
-void UploadFile::release_part() {
+bool UploadFile::release_part() {
+    bool closed = true;
     if (file_fd >= 0) {
-        ::close(std::exchange(file_fd, -1));
+        closed = ::close(std::exchange(file_fd, -1)) == 0;
     }
     EVP_MD_CTX_free(std::exchange(hash_ctx_, nullptr));
-    if (!temp_path.empty() && RemoveFileIfExists(temp_path)) {
+    if (!temp_path.empty()) {
+        if (!RemoveFileIfExists(temp_path)) {
+            LogCleanupError("cannot remove upload temporary file", temp_path, errno);
+            return false;
+        }
         temp_path.clear();
     }
+    return closed;
 }
 
 UploadFile::~UploadFile() {
@@ -397,12 +414,16 @@ Upload UploadFile::handle_upload_file(Buffer& readBuff_){
     if (object.created_shards &&
         (!SyncDirectory(FileRouter::Instance().ObjectDir()) ||
          !SyncDirectory(path.parent_path().parent_path()))) {
+        // Roll back the newly created empty leaf so a retry syncs both parents.
+        if (::rmdir(path.parent_path().c_str()) != 0) {
+            LogCleanupError("cannot remove unsynced shard", path.parent_path(), errno);
+        }
         return false;
     }
 
     struct stat status{};
     if (::lstat(path.c_str(), &status) == 0) {
-        return S_ISREG(status.st_mode) && add_or_increment_object(object, false);
+        return S_ISREG(status.st_mode) && release_part() && add_or_increment_object(object, false);
     }
     if (errno != ENOENT || !SyncFileData(file_fd) ||
         ::close(std::exchange(file_fd, -1)) != 0) {
@@ -415,7 +436,9 @@ Upload UploadFile::handle_upload_file(Buffer& readBuff_){
     temp_path.clear();
     if (!SyncDirectory(path.parent_path()) ||
         !SyncDirectory(FileRouter::Instance().TempDir())) {
-        RemoveFileIfExists(path);
+        if (!RemoveFileIfExists(path)) {
+            LogCleanupError("cannot remove unsynced object", path, errno);
+        }
         return false;
     }
     return add_or_increment_object(object, true);
@@ -457,21 +480,13 @@ Upload UploadFile::handle_upload_file(Buffer& readBuff_){
     // 返回已有对象的 ID。
     std::uint64_t object_id =
         static_cast<std::uint64_t>(mysql_insert_id(connection));
-    if (object_id == 0) {
-        mysql_rollback(connection);
-        return false;
-    }
-
     const std::string file_sql =
         "INSERT INTO `file` (user_id, file_name, object_id) "
         "VALUES (" + std::to_string(user_id) + ", ?, " +
         std::to_string(object_id) + ")";
 
-    MYSQL_STMT* file_stmt = mysql_stmt_init(connection);
-    if (!file_stmt) {
-        mysql_rollback(connection);
-        return false;
-    }
+    std::unique_ptr<MYSQL_STMT, decltype(&mysql_stmt_close)> file_stmt(
+        mysql_stmt_init(connection), mysql_stmt_close);
 
     unsigned long file_name_len =
         static_cast<unsigned long>(file_name.size());
@@ -482,16 +497,15 @@ Upload UploadFile::handle_upload_file(Buffer& readBuff_){
     file_param.buffer_length = file_name_len;
     file_param.length = &file_name_len;
 
-    const bool file_ok =
-        mysql_stmt_prepare(file_stmt, file_sql.c_str(),
-                           static_cast<unsigned long>(file_sql.size())) == 0 &&
-        mysql_stmt_bind_param(file_stmt, &file_param) == 0 &&
-        mysql_stmt_execute(file_stmt) == 0;
-    mysql_stmt_close(file_stmt);
+    const bool file_ok = object_id != 0 && file_stmt &&
+        mysql_stmt_prepare(file_stmt.get(), file_sql.c_str(), file_sql.size()) == 0 &&
+        mysql_stmt_bind_param(file_stmt.get(), &file_param) == 0 &&
+        mysql_stmt_execute(file_stmt.get()) == 0;
 
     if (!file_ok) {
-        if (mysql_rollback(connection) == 0 && published && inserted) {
-            RemoveFileIfExists(object.path);
+        if (mysql_rollback(connection) == 0 && published && inserted &&
+            !RemoveFileIfExists(object.path)) {
+            LogCleanupError("cannot remove rolled-back object", object.path, errno);
         }
         return false;
     }
@@ -608,7 +622,7 @@ bool UploadFile::delete_file(std::size_t current_user_id,
 
     std::uint64_t user_id_value = current_user_id;
     const std::string select_sql =
-        "SELECT f.file_id,f.object_id,o.storage_path,o.ref_count "
+        "SELECT f.object_id,o.storage_path,o.ref_count "
         "FROM `file` AS f JOIN object AS o ON o.object_id=f.object_id "
         "WHERE f.file_id=? AND f.user_id=? FOR UPDATE;";
     const auto make_statement = [connection]() {
@@ -640,30 +654,26 @@ bool UploadFile::delete_file(std::size_t current_user_id,
         return false;
     }
 
-    std::uint64_t selected_file_id = 0;
     std::uint64_t object_id = 0;
     std::array<char, 513> storage_path_buffer{};
     unsigned long storage_path_length = 0;
     std::uint64_t ref_count = 0;
-    MYSQL_BIND select_result[4]{};
+    MYSQL_BIND select_result[3]{};
     select_result[0].buffer_type = MYSQL_TYPE_LONGLONG;
-    select_result[0].buffer = &selected_file_id;
+    select_result[0].buffer = &object_id;
     select_result[0].is_unsigned = true;
-    select_result[1].buffer_type = MYSQL_TYPE_LONGLONG;
-    select_result[1].buffer = &object_id;
-    select_result[1].is_unsigned = true;
-    select_result[2].buffer_type = MYSQL_TYPE_STRING;
-    select_result[2].buffer = storage_path_buffer.data();
-    select_result[2].buffer_length = storage_path_buffer.size();
-    select_result[2].length = &storage_path_length;
-    select_result[3].buffer_type = MYSQL_TYPE_LONGLONG;
-    select_result[3].buffer = &ref_count;
-    select_result[3].is_unsigned = true;
+    select_result[1].buffer_type = MYSQL_TYPE_STRING;
+    select_result[1].buffer = storage_path_buffer.data();
+    select_result[1].buffer_length = storage_path_buffer.size();
+    select_result[1].length = &storage_path_length;
+    select_result[2].buffer_type = MYSQL_TYPE_LONGLONG;
+    select_result[2].buffer = &ref_count;
+    select_result[2].is_unsigned = true;
     if (mysql_stmt_bind_result(stmt.get(), select_result) != 0 ||
         mysql_stmt_store_result(stmt.get()) != 0 ||
         mysql_stmt_fetch(stmt.get()) != 0 ||
         storage_path_length > storage_path_buffer.size() ||
-        selected_file_id != requested_file_id || ref_count == 0) {
+        ref_count == 0) {
         mysql_rollback(connection);
         return false;
     }
@@ -738,11 +748,9 @@ bool UploadFile::delete_file(std::size_t current_user_id,
     object_params[1].buffer_type = MYSQL_TYPE_LONGLONG;
     object_params[1].buffer = &ref_count;
     object_params[1].is_unsigned = true;
-    const unsigned long object_param_count = ref_count > 1 ? 2 : 1;
     if (mysql_stmt_prepare(stmt.get(), object_sql.data(),
                            static_cast<unsigned long>(object_sql.size())) != 0 ||
         mysql_stmt_bind_param(stmt.get(), object_params) != 0 ||
-        mysql_stmt_param_count(stmt.get()) != object_param_count ||
         mysql_stmt_execute(stmt.get()) != 0 ||
         mysql_stmt_affected_rows(stmt.get()) != 1) {
         mysql_rollback(connection);
@@ -753,9 +761,9 @@ bool UploadFile::delete_file(std::size_t current_user_id,
         mysql_rollback(connection);
         return false;
     }
-    if (ref_count == 1 && ::unlink(object_path.c_str()) != 0 &&
-        errno != ENOENT) {
-        return false;
+    if (ref_count == 1 && !RemoveFileIfExists(object_path)) {
+        // Logical deletion has committed; report the orphan for manual cleanup.
+        LogCleanupError("delete committed, cannot unlink", object_path, errno);
     }
     return true;
 }

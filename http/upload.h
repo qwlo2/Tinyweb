@@ -28,7 +28,7 @@ enum class MultipartState {
 };
 class UploadFile{
     private:
-        void release_part();
+        bool release_part();
         size_t user_id;
         int file_id;
         size_t writed_size;
