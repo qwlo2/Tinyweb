@@ -355,6 +355,10 @@ Upload UploadFile::handle_upload_file(Buffer& readBuff_){
        }
  }
  bool UploadFile::init_fileds(){
+    // A failed unlink leaves this part responsible for the old path.
+    if (!temp_path.empty()) {
+        return false;
+    }
     auto path = FileRouter::Instance().UploadTempPath(get_user_id(), get_filename());
     if (path.empty()) {
         return false;
@@ -446,8 +450,19 @@ Upload UploadFile::handle_upload_file(Buffer& readBuff_){
 
  // 在同一事务中增加物理对象引用，并建立用户逻辑文件记录。
  bool UploadFile::add_or_increment_object(const FileRouter::ObjectLocation& object, bool published){
+    const auto log_retained = [&](const char* stage, const char* reason) {
+        if (published) {
+            if (Log::Instance()->IsOpen()) {
+                LOG_ERROR("published object retained after %s: %s (%s)", stage, object.path.c_str(), reason);
+            } else {
+                std::fprintf(stderr, "published object retained after %s: %s (%s)\n",
+                             stage, object.path.c_str(), reason);
+            }
+        }
+    };
     auto mysql_ = SqlConnPool::Instance()->GetConn();
     if (!mysql_ || user_id == static_cast<size_t>(-1)) {
+        log_retained("upload setup", mysql_ ? "invalid user" : "no database connection");
         return false;
     }
 
@@ -457,6 +472,7 @@ Upload UploadFile::handle_upload_file(Buffer& readBuff_){
     const std::string file_name = get_filename();
 
     if (mysql_query(connection, "START TRANSACTION") != 0) {
+        log_retained("START TRANSACTION", mysql_error(connection));
         return false;
     }
 
@@ -471,6 +487,7 @@ Upload UploadFile::handle_upload_file(Buffer& readBuff_){
    //object_id = LAST_INSERT_ID(object_id)会将LAST_INSERT_ID设置object_id
    //随后返回object_id，这样mysql_insert_id就可以获得当前的会将LAST_INSERT_ID设置object_id
     if (mysql_query(connection, object_sql.c_str()) != 0) {
+        log_retained("object upsert", mysql_error(connection));
         mysql_rollback(connection);
         return false;
     }
@@ -503,13 +520,16 @@ Upload UploadFile::handle_upload_file(Buffer& readBuff_){
         mysql_stmt_execute(file_stmt.get()) == 0;
 
     if (!file_ok) {
-        if (mysql_rollback(connection) == 0 && published && inserted &&
+        if (mysql_rollback(connection) != 0) {
+            log_retained("rollback", mysql_error(connection));
+        } else if (published && inserted &&
             !RemoveFileIfExists(object.path)) {
             LogCleanupError("cannot remove rolled-back object", object.path, errno);
         }
         return false;
     }
     if (mysql_commit(connection) != 0) {
+        log_retained("commit", mysql_error(connection));
         mysql_rollback(connection);
         return false;
     }
@@ -625,15 +645,8 @@ bool UploadFile::delete_file(std::size_t current_user_id,
         "SELECT f.object_id,o.storage_path,o.ref_count "
         "FROM `file` AS f JOIN object AS o ON o.object_id=f.object_id "
         "WHERE f.file_id=? AND f.user_id=? FOR UPDATE;";
-    const auto make_statement = [connection]() {
-        return std::shared_ptr<MYSQL_STMT>(
-            mysql_stmt_init(connection), [](MYSQL_STMT* value) {
-                if (value) {
-                    mysql_stmt_close(value);
-                }
-            });
-    };
-    auto stmt = make_statement();
+    std::unique_ptr<MYSQL_STMT, decltype(&mysql_stmt_close)> stmt(
+        mysql_stmt_init(connection), mysql_stmt_close);
     if (!stmt) {
         mysql_rollback(connection);
         return false;
@@ -687,7 +700,7 @@ bool UploadFile::delete_file(std::size_t current_user_id,
 
     const std::string delete_share_sql =
         "DELETE FROM share WHERE file_id=?;";
-    stmt = make_statement();
+    stmt.reset(mysql_stmt_init(connection));
     if (!stmt) {
         mysql_rollback(connection);
         return false;
@@ -707,7 +720,7 @@ bool UploadFile::delete_file(std::size_t current_user_id,
 
     const std::string delete_file_sql =
         "DELETE FROM `file` WHERE file_id=? AND user_id=?;";
-    stmt = make_statement();
+    stmt.reset(mysql_stmt_init(connection));
     if (!stmt) {
         mysql_rollback(connection);
         return false;
@@ -736,7 +749,7 @@ bool UploadFile::delete_file(std::size_t current_user_id,
         object_sql =
             "DELETE FROM object WHERE object_id=? AND ref_count=1;";
     }
-    stmt = make_statement();
+    stmt.reset(mysql_stmt_init(connection));
     if (!stmt) {
         mysql_rollback(connection);
         return false;
