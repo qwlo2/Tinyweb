@@ -106,6 +106,7 @@ public:
     }
 
     bool IsKeepAlive() const ;
+    bool HasBufferedInput() const { return readBuff_.ReadableBytes() != 0; }
     bool  versityToken(size_t& user_id);
 
     static bool isET;

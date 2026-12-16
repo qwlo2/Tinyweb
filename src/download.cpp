@@ -2,7 +2,9 @@
 #include "file_router.h"
 #include "log.h"
 #include "sqlconnpool.h"
+#include <algorithm>
 #include <array>
+#include <cerrno>
 #include <charconv>
 #include <cstddef>
 #include <ctime>
@@ -33,6 +35,7 @@ void Download::parase_filed(std::list<std::string>& list){
 
 }
  void Download::init(){
+         inited = false;
          filename={};
           user_id=-1;
            file_size=0;
@@ -181,59 +184,32 @@ DownloadResult   Download::openfile(){
 //         ↓
 // mysql_stmt_fetch()        // 一行一行取
 }
-  DownloadResult Download::handle_down(int sockfd){
-    if (file_size==0||remaining==0) {
-      return  DownloadResult::Finished;
-    }
-    constexpr size_t CHUNK_SIZE = 64 * 1024;
-   constexpr size_t MAX_SEND_PER_EVENT = 256 * 1024;
-   size_t sent_this_time = 0;
-   size_t remain=range_end-offset+1;
-      off_t offset_ = static_cast<off_t>(offset);
-      //限制单次事件处理的发送预算
-      while (remain>0) {
-    size_t count = std::min(CHUNK_SIZE, remain);
-
-        ssize_t n = ::sendfile(sockfd, fileFd, &offset_, count);
-        if (n > 0) {
-          //当 offset 参数非空时，sendfile() 本身会更新
-          if (offset_==0) {
-            //当第一次为0时
-             offset_+=n;
-          }
-           //保存offset状态
-           offset=static_cast<size_t>(offset_);
-
-          sent_this_time+=n;
-          remain-=n;
-          if (sent_this_time>=MAX_SEND_PER_EVENT) {
-              return  DownloadResult::NeedWrite;
-          }
-          continue;
+DownloadResult Download::handle_down(int sockfd) {
+    // 单轮最多发送 256 KiB，短写后只提交本轮剩余预算。
+    constexpr size_t max_send = 256 * 1024;
+    size_t budget = std::min(max_send, remaining);
+    off_t position = static_cast<off_t>(offset);
+    while (budget > 0) {
+        const ssize_t sent = ::sendfile(sockfd, fileFd, &position, budget);
+        if (sent > 0) {
+            offset = static_cast<size_t>(position);
+            remaining -= sent;
+            budget -= sent;
+            continue;
         }
-
+        if (sent == 0) {
+            return DownloadResult::Error;
+        }
         if (errno == EINTR) {
-          // 被信号中断，重新调用
-          continue;
+            continue;
         }
-
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
-          // socket 发送缓冲区满
-          // 保存当前 offset，监听 EPOLLOUT
-          return DownloadResult::NeedWrite;
+            return DownloadResult::NeedWrite;
         }
-
-        // 其他错误
-        // 下载失败
-        break;
-      }
-       //n > 0是不会有n==0
-        if (remain == 0) {
-          // 文件已经到 EOF
-          return DownloadResult::Finished;
-        }
-       return DownloadResult::Error;
-}   
+        return DownloadResult::Error;
+    }
+    return remaining == 0 ? DownloadResult::Finished : DownloadResult::NeedWrite;
+}
 
 size_t Download::get_content_length(){
     return  remaining;

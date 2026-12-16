@@ -39,7 +39,7 @@ class Buffer{
      std::string::size_type find(const char* res,int len);
 
     ssize_t ReadFd(int fd, int* saveErrno);
-    ssize_t WriteFd(int fd, size_t&  len);
+    ssize_t WriteFd(int fd, size_t len);
     //解析报文时由于每次都不一定能够解析完整，因此会残留
     //导致rpos前方的空间被浪费
     //上传文件等每次都要保留------boundary--以防止结束符被写入文件

@@ -1,9 +1,9 @@
 #include "buffer.h"
-#include "Auth.h"
 #include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <sys/types.h>
 #include <sys/uio.h>
@@ -87,52 +87,41 @@ void Buffer::Append(const void* data, size_t len){
 void Buffer::Append(const Buffer& buff){
     Append(buff.Peek(),buff.ReadableBytes());
 }
-//fd中读取到buffer
-ssize_t Buffer::ReadFd(int fd, int* saveErrno){
-   // char buff[65535-buf_size];数组要常量是因为栈变量的大小要确定，指针和vector底层都是堆空间
-    size_t  length=200000-buffer_.size();
-    char* buff=new char[length];//设置上限，最大195kb，socket缓冲区的default值是 212992
-     iovec iov[2];//2个地方分别是buffer和临时缓冲区，配合readv，writev，read/write依次写满
-     const size_t save_writableBytes=WritableBytes();
-    iov[0].iov_base=BeginWrite();
-    iov[0].iov_len=save_writableBytes;
-    iov[1].iov_base=buff;
-    iov[1].iov_len=length;
-
-    const ssize_t len=readv(fd, iov,2);
-    if(len<0){
+ssize_t Buffer::ReadFd(int fd, int* saveErrno) {
+    // 同步 readv 结束后立即复制溢出部分，每个读线程复用一块暂存区。
+    constexpr size_t read_limit = 200000;
+    static thread_local auto overflow = std::make_unique_for_overwrite<char[]>(read_limit);
+    const size_t writable = WritableBytes();
+    const size_t extra = read_limit - std::min(read_limit, buffer_.size());
+    iovec buffers[] = {{BeginWrite(), writable}, {overflow.get(), extra}};
+    ssize_t n;
+    do {
+        n = ::readv(fd, buffers, extra ? 2 : 1);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) {
         *saveErrno = errno;
+        return n;
     }
-    else if(static_cast<size_t>(len)<=save_writableBytes){
-         HasWritten(len);
+
+    const size_t received = static_cast<size_t>(n);
+    HasWritten(std::min(received, writable));
+    if (received > writable) {
+        Append(overflow.get(), received - writable);
     }
-    else  {
-        //扩容
-        writePos_=buffer_.size();
-        Append(buff,len-save_writableBytes);
-    }
-    delete[]  buff;
-    return len;
+    return n;
 }
-//向fd中写入
-ssize_t Buffer::WriteFd(int fd, size_t& len_){
-   // size_t save_ReadableBytes=ReadableBytes();
-   //len是要传的大小也兼顾已经write的大小
-   ssize_t offect=0;
-    while (offect<len_) {
-    ssize_t tmp=write(fd,Peek()+offect,len_-offect);
-    if(tmp>0){
-        // readPos_+=tmp;
-         offect+=tmp;
+
+ssize_t Buffer::WriteFd(int fd, size_t len) {
+    size_t written = 0;
+    while (written < len) {
+        const ssize_t n = ::write(fd, Peek() + written, len - written);
+        if (n > 0) {
+            written += n;
+        } else if (n == 0 || errno != EINTR) {
+            break;
+        }
     }
-    else if (tmp<0&&errno==EINTR) {
-        continue;
-    }
-    //其他错误
-    break;
-  }
-    //2种情况，写完，错误,文件的写入没有缓冲区满
-     return offect;
+    return written;
 }
 char* Buffer::BeginPtr_(){
     //return  &*buffer_.begin();
@@ -141,35 +130,24 @@ char* Buffer::BeginPtr_(){
 const char* Buffer::BeginPtr_() const{
    return  buffer_.data();
 }
-//调整空间
-void Buffer::MakeSpace_(size_t len){
-    //begin____readpos____writepos____end
-    //是个循坏写入的buffer，当0-radpos和writepos-end都小于len时，扩容
-     if(WritableBytes()+PrependableBytes()<len){
-          buffer_.resize(writePos_+len);
-     }
-     else {
-        char* ch=BeginPtr_();
-        size_t save=ReadableBytes();
-        //移动到最前方
-         std::copy(ch+readPos_,ch+writePos_,ch);
-         readPos_=0;
-         writePos_=readPos_+save;
-         assert(save == ReadableBytes());
-     }
+void Buffer::MakeSpace_(size_t len) {
+    if (WritableBytes() + PrependableBytes() < len) {
+        buffer_.resize(writePos_ + len);
+    } else {
+        adjust_pos();
+    }
 }
-void Buffer::adjust_pos(){
-      if (readPos_==0) {
-         return;
-      }
-      char* ch=BeginPtr_();
-        size_t save=ReadableBytes();
-        //移动到最前方
-         std::copy(ch+readPos_,ch+writePos_,ch);
-         readPos_=0;
-         writePos_=readPos_+save;
-         assert(save == ReadableBytes());
+
+void Buffer::adjust_pos() {
+    if (readPos_ == 0) {
+        return;
+    }
+    const size_t remaining = ReadableBytes();
+    std::memmove(buffer_.data(), Peek(), remaining);
+    readPos_ = 0;
+    writePos_ = remaining;
 }
+
 std::string::size_type Buffer::find(const std::string& target){
     if (target.empty()) {
         return 0;

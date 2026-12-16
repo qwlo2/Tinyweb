@@ -1,5 +1,7 @@
 # Tinyweb 云盘压测
 
+要比较 Git 基线和未提交的工作区，使用 [隔离 A/B 测试](AB_TESTING.md)。`python3 benchmark/run_ab.py --plan` 仅预览，`python3 benchmark/run_ab.py --profile smoke` 构建两个副本并运行短时验证。下面的单版本入口需要自行准备运行中的服务。
+
 `run_benchmark.py` 使用 Python 标准库编排测试：功能门禁和并发上传调用系统 `curl`，静态页面、登录态文件列表和文件下载调用 `wrk --latency`。脚本不会修改服务器源码、接口或数据库结构，也不会把静态页面 QPS 描述成整个云盘业务 QPS。
 
 `run_upload_soak.py` 用固定并发持续上传，适合观察长时间运行时的吞吐、延迟、错误率、CPU 和 RSS 趋势。它与短时矩阵压测分开，避免把一次上传批次误当成耐久测试。

@@ -485,7 +485,7 @@ void HttpRequest::para_up_File(UploadFile& filer){
   //  int tag=DEFAULT_HTML_TAG.find(path_)->second;
              // LOG_DEBUG("upload file:%s",file_filed.);
                // filer.parase_filed(file_filed);
-                filer.get_boundary()=header_["boundary"];
+                filer.set_boundary(header_["boundary"]);
                 // LOG_DEBUG("upload file:%s",filer.get_filename().c_str());
                 path_="/error.html";
   }

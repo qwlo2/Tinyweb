@@ -33,6 +33,11 @@ class eventloop{
       int SetFdNonblock(int fd);
       void SendError_(int fd, const char*info);
       void ExtentTime_(HttpConn* client);
+      void dispatchRequest(int fd, const std::shared_ptr<HttpConn>& conn);
+      void writeResponse(int fd, const std::shared_ptr<HttpConn>& conn);
+      void finishResponse(int fd, const std::shared_ptr<HttpConn>& conn);
+      void closeCurrent(int fd, const std::shared_ptr<HttpConn>& conn);
+      void rearm(int fd, const std::shared_ptr<HttpConn>& conn, uint32_t events);
       bool isCurrentConnection(int fd, const std::shared_ptr<HttpConn>& conn) const;
       public:
     //fd是进程共享，并且可以跨线程addepoll，但是为了不混乱，用queue执行
@@ -40,10 +45,9 @@ class eventloop{
        eventloop(eventloop* loop);
       ~eventloop();
       bool Is_in_own_thrad();
-      //为了统一事件处理，无论自己还是其他的都通过任务队列来处理
-      //因此要分辨是自己还是其他任务
-      void push_and_do_task(const std::function<void()>& cb);
-      void pushtask(const std::function<void()>& cb);
+      // 当前事件线程直接执行，其他线程通过任务队列唤醒它。
+      void push_and_do_task(std::function<void()> cb);
+      void pushtask(std::function<void()> cb);
       void Do_task();
       //从rector的事件循坏
       void loop();
@@ -69,8 +73,7 @@ class eventloop{
        //处理分享
       void hadleShare(int fd,const std::shared_ptr<HttpConn> conn);
       void handleCloudData(int fd,const std::shared_ptr<HttpConn> conn);
-      //读写完调用它
-      void process(int fd);
+
 
       void stop(){
         stopping=true;

@@ -214,6 +214,10 @@ sockaddr_in HttpConn::GetAddr() const{
 
 ProcessResult HttpConn::process(){
      
+     if (file.inited) {
+         return ProcessResult::Upload;
+     }
+     sta = actual_ProcessResult::responseOnly;
      auto result = request_.parse(readBuff_);
      responseResult ret;
     switch (result) {
@@ -237,31 +241,19 @@ ProcessResult HttpConn::process(){
        return  ProcessResult::ReadyWrite;
    }
 
-     //将所有的剩余数据调到前方，用来控制缓存区大小
-     readBuff_.adjust_pos();
+
     switch (request_.route()) {
         case  RouteType::NeedAuth:
                     sta =actual_ProcessResult::NeedAuth;
                  return   ProcessResult::NeedAuth;
 
         case RouteType::Upload:
-          // sta= ProcessResult::;
-          if (!file.inited) {
-
-            // 文件重传，验证失败
-             if (!versityToken(file.get_user_id()) ) {
+          if (!versityToken(file.get_user_id())) {
               ret = responseResult::Unauthorized;
               break;
-            }
-              file.inited = true;
-              //这里只是将boundary进行交接以及设置path
-              //为了多文件同时上传的实现，将filebody的解析移动到upload
-             request_.para_up_File(file);
-            //  if ( !file.init_fileds()) {
-            //   ret = responseResult::ServerError;
-            //   break;
-            // }
           }
+          request_.para_up_File(file);
+          file.inited = true;
           sta =actual_ProcessResult::Upload;
           return   ProcessResult::Upload;
     
@@ -387,7 +379,10 @@ ProcessResult HttpConn::process(){
            break;
        case responseResult::ServerError:
            code=500;
-           readBuff_.RetrieveAll();
+           // 下载请求已完整消费，缓冲区里可能还有下一条请求。
+           if (this->sta != actual_ProcessResult::Download) {
+               readBuff_.RetrieveAll();
+           }
            break;
        case responseResult::BadRequest:
            code=400;
@@ -441,7 +436,9 @@ void HttpConn::makeResponse(responseResult  sta){
          response_.MakeResponse(writeBuff_,sta);
    // 本次请求已经形成响应，解析器状态重置；readBuff_ 中未消费的下一请求字节会保留。
      request_.Init();
-     file.init();
+     if (file.inited) {
+         file.init();
+     }
     // d_file.init();放在handle-down中，因为响应报文之后才是正式的d-file开始传输文件
 
      iov_[0].iov_base=const_cast<char*>(writeBuff_.Peek());
@@ -461,10 +458,11 @@ ssize_t HttpConn::read(int* saveErrno){
     }
     ssize_t len=0;
     ssize_t total=0;
-    //在纯ET下，维持64kb缓冲区，当socket——buffer>64kb时重新注册会阻塞
+    // 只有继续从 socket 读时才压紧残留数据，避免逐请求移动流水线中的后续报文。
+    readBuff_.adjust_pos();
     //而在EPOLLSHOT下回强制状态先为未读/可写，因此会再次通知不会阻塞
     do{
-         if (readBuff_.WritableBytes() == 0) {
+         if (total > 0 && readBuff_.WritableBytes() == 0) {
            // 本轮缓冲区已满，返回上层解析和消费
            break;
         }
@@ -485,16 +483,18 @@ ssize_t HttpConn::read(int* saveErrno){
     }while(isET);
     return total;
 }
-//将iov的0的writerbuffer和1的file
-//通过iov写入fd
+// 对端可能在首次写入前已经关闭，只向调用者返回错误。
 ssize_t HttpConn::write(int* saveErrno){
      if(isClose_||fd_<0){
         *saveErrno=ECANCELED;
         return -1;
      }
+     msghdr message{};
+     message.msg_iov = iov_;
+     message.msg_iovlen = iovCnt_;
      ssize_t len=-1;
      do {
-        len=writev(fd_, iov_,iovCnt_);
+        len=::sendmsg(fd_, &message, MSG_NOSIGNAL);
         if (len<0) {
             //中断的时候继续，其他的直接返回
            if (errno==EINTR) {
@@ -579,55 +579,42 @@ Upload HttpConn ::handle_upload_file(){
 bool HttpConn::get_download_inited(){
      return d_file.inited;
 }
-DownloadResult HttpConn::handle_response_write(){
-   
-    while (true) {
-        int errno_=0;
-     int ret=write(&errno_);
-      
-     if (ToWriteBytes()==0) {//由于conn.write的设计，返回值为>0和-1+EWOULDBLOCK，或者错误；0被避免了
-        //ret==0不能判断是否写完，要根据iov的长度来判断
-          d_file.inited=false;
-          return  DownloadResult::Finished;
-     }else if (ret<0&&(errno_==EWOULDBLOCK||errno_==EAGAIN)) {
-           //loop还要进行特殊处理，暂时未处理
-             d_file.inited=true;
-           return  DownloadResult::NeedWrite;
+DownloadResult HttpConn::handle_response_write() {
+    int error = 0;
+    const auto written = write(&error);
+    if (ToWriteBytes() == 0) {
+        d_file.inited = false;
+        return DownloadResult::Finished;
+    }
+    if (written < 0 && (error == EWOULDBLOCK || error == EAGAIN)) {
+        return DownloadResult::NeedWrite;
+    }
+    return DownloadResult::Error;
+}
 
-     }else {
-        d_file.inited=false;
-       return  DownloadResult::Error;
-     }
-     }
-} 
-DownloadResult HttpConn::handle_down(){
+DownloadResult HttpConn::handle_down() {
     if (d_file.inited) {
-          //先打开文件，来判断响应报文的code
-        auto tmp=std::move(d_file.openfile());
-     if (tmp==DownloadResult::Error) {
-        
-        makeResponse(responseResult::ServerError);
-         sta=actual_ProcessResult::ServerError;
-        //needwrite代表等待缓冲区，其他的直接写
-        return  DownloadResult::Error;
-     }else if (tmp==DownloadResult::RangeError) {
-         makeResponse(responseResult::RangeError);
-         sta=actual_ProcessResult::RangeError;
-         //必须切换，不然在onwrite中还是会调用doanload
-         return  DownloadResult::RangeError;
-     }
-     //放在process时，当中途错误，仍然会创建错误的报文
-      makeResponse(responseResult::Download);
+        const auto opened = d_file.openfile();
+        if (opened != DownloadResult::Finished) {
+            // 先生成响应，416 的 Content-Range 仍需要文件长度。
+            const bool rangeError = opened == DownloadResult::RangeError;
+            makeResponse(rangeError ? responseResult::RangeError : responseResult::ServerError);
+            sta = rangeError ? actual_ProcessResult::RangeError : actual_ProcessResult::ServerError;
+            d_file.init();
+            return DownloadResult::NeedWrite;
+        }
 
-      if (auto ret=std::move(handle_response_write());ret!=DownloadResult::Finished) {
-          return ret;
-      }
+        makeResponse(responseResult::Download);
+        const auto headers = handle_response_write();
+        if (headers != DownloadResult::Finished) {
+            return headers;
+        }
     }
-    auto tmp=std::move(d_file.handle_down(fd_));
-    if (tmp==DownloadResult::Finished) {
-       d_file.init();
+    const auto result = d_file.handle_down(fd_);
+    if (result == DownloadResult::Finished) {
+        d_file.init();
     }
-    return  tmp;
+    return result;
 }
 
 bool HttpConn::handle_route(){

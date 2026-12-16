@@ -17,6 +17,7 @@
 #include <openssl/types.h>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -95,7 +96,8 @@ void UploadFile::parase_filed(){
 }
 void UploadFile::init(){
   user_id = 0;
-  boundary = {};
+  end_boundary.clear();
+  inited = false;
   file_part_init();
 }
 void UploadFile::file_part_init(){
@@ -105,10 +107,8 @@ void UploadFile::file_part_init(){
   has_part=false;
   ready_rece_data = false;
   writed_size = 0;
-  ready_write_size = 0;
   fileds = {};
   file_filed = {};
-  inited = false;
   release_part();
 }
 
@@ -137,15 +137,10 @@ size_t& UploadFile::get_user_id(){
 std::string& UploadFile::get_filename(){
       return  fileds["file"];
 }
-void UploadFile::incr_writed_size(size_t num){
-     writed_size+=num;
+void UploadFile::set_boundary(const std::string& boundary) {
+    end_boundary = "\r\n--" + boundary;
 }
-void UploadFile::incr_ready_write_size(size_t num){
-     ready_write_size+=num;
-}
-std::string& UploadFile::get_boundary(){
-     return boundary;
- }
+
   bool UploadFile::ParseFileBody(const std::string& line){
      //Content-Disposition: form-data; name="url"
 //http://127.0.0.1:1316/file(resume)
@@ -195,92 +190,40 @@ std::string& UploadFile::get_boundary(){
     }
      return true;
   }
- Upload UploadFile::upload_file(int file_fd,Buffer& readBuff_){
-       //因为结束符不一定是连贯的
-       //\r\n--boundary-- \r\n
-       //因为可能有粘包，因此只能找到/r/n，并保留它之后的所有
-      
-
-     const std::string end_boundary =
-        "\r\n--" + boundary;
-   while (true) {
-    const size_t readable = readBuff_.ReadableBytes();
-
-    if (readable == 0) {
+Upload UploadFile::upload_file(int file_fd, Buffer& readBuff_) {
+    const std::string_view data(readBuff_.Peek(), readBuff_.ReadableBytes());
+    const size_t reserve = end_boundary.size() - 1;
+    if (data.size() <= reserve) {
         return Upload::NeedRead;
     }
-    auto pos = readBuff_.find(end_boundary);
 
-    size_t safe_size = 0;
-    bool is_end = false;
-       
-    if (pos != std::string::npos) {
-        safe_size = pos;
-        is_end = true;
-    }else {
-        //三种情况，不含，含部分，全部
-        //此时为部分或不含
-        //部分是最多为end_boundary.size() - 1
-        const size_t reserve = end_boundary.size() - 1;
-
-        if (readable <= reserve) {
-            return Upload::NeedRead;
+    // 跳过正文中碰巧相同的前缀，整段数据只写入和计算一次摘要。
+    size_t pos = data.find(end_boundary);
+    while (pos != std::string_view::npos) {
+        const auto suffix = data.substr(pos + end_boundary.size());
+        if (suffix.size() < 2 || suffix.starts_with("--") || suffix.starts_with("\r\n")) {
+            break;
         }
-        safe_size = readable - reserve;
+        pos = data.find(end_boundary, pos + 1);
     }
 
-       int saveErrno=0;
-       //hash的data和len
-       auto datas=readBuff_.Peek();
-      
-       ssize_t ret=readBuff_.WriteFd(file_fd, safe_size);
-       writed_size+=ret;
-        ready_write_size += ret;
-       readBuff_.Retrieve(ret);
-        
-       if (ret!=safe_size) {
-           return  Upload::UploadError;
-       }
-       //进行增量hash
-       if (!chunkhash(datas,safe_size)) {
-             return Upload::UploadError;
-       }
-       if (is_end) {
-         //不够
-         if (readBuff_.ReadableBytes()<end_boundary.size()+4) {
-            return Upload::NeedRead;
-         }
-         //\r\n--boundary-- \r\n或者\r\n--boundary/r/n
-         std::string line(readBuff_.Peek(),end_boundary.size()+4);
-         
-         if (line.starts_with(end_boundary+"\r\n")) {
-            //下一个文件
-            has_part=true;
-         }else if (!line.starts_with(end_boundary+"--")) {
-            //此时不一定是错误，可能是文件数据
-             datas=readBuff_.Peek();
-            safe_size = end_boundary.size() + 1;
-            ret = readBuff_.WriteFd(file_fd, safe_size);
-            writed_size += ret;
-            ready_write_size += ret;
-            readBuff_.Retrieve(ret);
-            if (ret != safe_size) {
-              return Upload::UploadError;
-            }
-            // 进行增量hash
-            if (!chunkhash(datas, safe_size)) {
-              return Upload::UploadError;
-            }
-            continue;
-         }
-          readBuff_.Retrieve(end_boundary.size()+2);
-         //--boundary--后面还有\r\n因此要一次性读取4个，但这里只需+2
-           return Upload::ReadyWrite;
-       }
-          //文件没有上传完成
-          return  Upload::NeedRead;
-   }
- }
+    // 分隔符可能横跨两次读取，保留尚未确定的尾部。
+    const size_t count = pos == std::string_view::npos ? data.size() - reserve : pos;
+    if (count > 0) {
+        if (readBuff_.WriteFd(file_fd, count) != static_cast<ssize_t>(count) ||
+            !chunkhash(data.data(), count)) {
+            return Upload::UploadError;
+        }
+        writed_size += count;
+        readBuff_.Retrieve(count);
+    }
+    if (pos == std::string_view::npos || readBuff_.ReadableBytes() < end_boundary.size() + 4) {
+        return Upload::NeedRead;
+    }
+    has_part = data.substr(pos + end_boundary.size()).starts_with("\r\n");
+    readBuff_.Retrieve(end_boundary.size() + 2);
+    return Upload::ReadyWrite;
+}
  //页缓存是内核维护的、可回写和可回收的中间缓冲。当磁盘跟不上时，
  // 内核会让 write() 变慢，从而把压力逐层传回网络端。因此即便 write() 后数据暂时还在内存中，整个上传依然是流式的。
 Upload UploadFile::handle_upload_file(Buffer& readBuff_){
@@ -295,7 +238,7 @@ Upload UploadFile::handle_upload_file(Buffer& readBuff_){
             std::string line(readBuff_.Peek(),lineend-readBuff_.Peek());
             //把剩下2个去除
             readBuff_.RetrieveUntil(lineend+2);
-            if (line.empty()||line=="--"+boundary) {
+            if (line.empty()||line == std::string_view(end_boundary).substr(2)) {
                 if (ready_rece_data) {
                     sta=MultipartState::PartBody;
                 }
@@ -306,7 +249,6 @@ Upload UploadFile::handle_upload_file(Buffer& readBuff_){
                 return Upload::UploadError;
             }
             continue;
-           sta=MultipartState::Finished;
          }
          if (sta==MultipartState::PartBody) {
            if (!part_init) {
@@ -317,9 +259,7 @@ Upload UploadFile::handle_upload_file(Buffer& readBuff_){
               part_init=true;
            }
 
-           auto ret = std::move(upload_file(file_fd, readBuff_));
-           // 将剩余的移动到前方，防止缓冲区无线扩大
-           readBuff_.adjust_pos();
+           const auto ret = upload_file(file_fd, readBuff_);
            // 上传完毕
            if (ret == Upload::ReadyWrite) {
               sta=MultipartState::Finished;
@@ -344,7 +284,6 @@ Upload UploadFile::handle_upload_file(Buffer& readBuff_){
           }
           if (has_part) {
              file_part_init();
-             sta=MultipartState::PartHeaders;
              continue;
           }
           //结束的\r\n

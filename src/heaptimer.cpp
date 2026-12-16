@@ -1,4 +1,5 @@
 #include "heaptimer.h"
+#include <utility>
 //#include "log.h"
 #include <arpa/inet.h> 
 #include <chrono>
@@ -52,35 +53,30 @@
      
 // }
 //不在延续，而是直接调整为timeout
-void HeapTimer::adjust(int id, int timeout){
-    auto& it=ref_[id];
-         //add时的起点应该是此时的时间所对应的计时器
-        int now_time=std::chrono::duration_cast<MS>(std::chrono::steady_clock::now()-current_time).count();
-      
-        int sumTime=timeout+now_time+temp_time;
-       TimerNode node;
-        node.cb=it->cb;
-        node.fd=id;
-        //因为tick时会计算temp-time，因此这里也要加上，还要向上取整
-        //保证一定超时
-       int node_slot=(sumTime+slot_time-1)/slot_time;
-      //如果正好是一轮，不要+1,因为，算的是currnt要走的路程，
-       node.rounds=(node_slot-1)/slot_count;
-       node.slot=(node_slot+current_slot)%slot_count;
-
-       time_wheel[node.slot].emplace_front(node);
-       time_wheel[it->slot].erase(it);
-      ref_[id]=time_wheel[node.slot].begin();
-
-}
-void HeapTimer::del_(int fd){
-    if (!ref_.contains(fd)) {
-       return;
+void HeapTimer::adjust(int id, int timeout) {
+    auto node = ref_.at(id);
+    const auto elapsed = std::chrono::duration_cast<MS>(Clock::now() - current_time).count();
+    const auto ticks = (timeout + elapsed + temp_time + slot_time - 1) / slot_time;
+    const int slot = (current_slot + ticks) % slot_count;
+    node->rounds = (ticks - 1) / slot_count;
+    if (slot != node->slot) {
+        // splice 保留节点和迭代器，ref_ 仍指向同一个定时器。
+        auto& target = time_wheel[slot];
+        target.splice(target.begin(), time_wheel[node->slot], node);
+        node->slot = slot;
     }
-     auto it=ref_[fd];
-    ref_.erase(fd);
-    time_wheel[it->slot].erase(it);
 }
+
+void HeapTimer::del_(int fd) {
+    const auto found = ref_.find(fd);
+    if (found == ref_.end()) {
+        return;
+    }
+    const auto node = found->second;
+    time_wheel[node->slot].erase(node);
+    ref_.erase(found);
+}
+
 void HeapTimer::add(int id, int timeout, const TimeoutCallBack& cb){
        if (ref_.empty()) {
            current_time=std::chrono::steady_clock::now();
@@ -99,8 +95,9 @@ void HeapTimer::add(int id, int timeout, const TimeoutCallBack& cb){
        node.rounds=(node_slot-1)/slot_count;
        node.slot=(node_slot+current_slot)%slot_count;
 
-       time_wheel[ node.slot].emplace_front(node);
-       ref_.emplace(id, time_wheel[ node.slot].begin());
+       auto& bucket = time_wheel[node.slot];
+       bucket.emplace_front(std::move(node));
+       ref_.emplace(id, bucket.begin());
 }
 // //基本没用
 // void HeapTimer::doWork(int id){//do后del
@@ -123,7 +120,8 @@ void HeapTimer::tick(){//处理所有到时fd
      current_time=Clock::now();
         return;
     }
-    int time=std::chrono::duration_cast<MS>(std::chrono::steady_clock::now()-current_time).count();
+    const auto time = std::chrono::duration_cast<MS>(Clock::now() - current_time).count();
+    current_time += MS(time);
     int slots=(time+temp_time)/slot_time;
      temp_time=(time+temp_time)%slot_time;
      for (int i=1;i<=slots;++i) {
@@ -136,14 +134,13 @@ void HeapTimer::tick(){//处理所有到时fd
           }
 
           int fd = it->fd;
-          auto cb = it->cb;
+          auto cb = std::move(it->cb);
           it = tmp.erase(it);
           ref_.erase(fd);
           cb();
         }
      }
     current_slot=(slots+current_slot)%slot_count;
-    current_time=Clock::now();
 }
 
 // void HeapTimer::pop(){

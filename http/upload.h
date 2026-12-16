@@ -32,8 +32,7 @@ class UploadFile{
         size_t user_id;
         int file_id;
         size_t writed_size;
-        std::string boundary;
-        size_t ready_write_size;
+        std::string end_boundary;
         EVP_MD_CTX* hash_ctx_ { nullptr};
         std::filesystem::path temp_path;
         int file_fd{-1};
@@ -53,10 +52,8 @@ class UploadFile{
 
        size_t& get_user_id();
        std::string& get_filename();
-       std::string&  get_boundary();
+       void set_boundary(const std::string& boundary);
        
-       void incr_writed_size(size_t num);
-       void incr_ready_write_size(size_t num);
        //处理文件存储
        Upload handle_upload_file(Buffer& readBuff_);
        //只要write到内核成功就可以，否则为失败，停止传输，返回文件重传
