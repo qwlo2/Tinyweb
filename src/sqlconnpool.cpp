@@ -1,93 +1,90 @@
 #include "sqlconnpool.h"
 #include "log.h"
-#include <semaphore.h>
- SqlConnPool::SqlConnPool(){
-    useCount_=0;
-    freeCount_=0;
- }
-    SqlConnPool::~SqlConnPool(){
-        ClosePool();
-    }
+#include <cerrno>
+#include <utility>
 
- SqlConnPool *SqlConnPool::Instance(){//单例
-    static SqlConnPool connsql;
-        return &connsql;
- }
+SqlConnPool::SqlConnPool() = default;
+SqlConnPool::~SqlConnPool() {
+    ClosePool();
+}
 
- std::shared_ptr<MYSQL>SqlConnPool::GetConn(){
-           if (!is_inited) {
-               return nullptr;
-           }
-            std::shared_ptr<MYSQL> sql_conn;
-            MYSQL* sql=nullptr;
+SqlConnPool* SqlConnPool::Instance() {
+    static SqlConnPool pool;
+    return &pool;
+}
 
-                sem_wait(&semId_);
-            std::lock_guard<std::mutex> lock(mutex_);
-           
-
-            sql=connQue_.front();
-            connQue_.pop();
-            ++useCount_;
-           --freeCount_;
-             sql_conn.reset(sql,[this](MYSQL* sql){
-                  FreeConn(sql);
-             });
-            return sql_conn;
-    }
-    void SqlConnPool::FreeConn(MYSQL * conn){
-           std::lock_guard<std::mutex> lock(mutex_);
-           connQue_.push(conn);
-           --useCount_;
-           ++freeCount_;
-           sem_post(&semId_);
-    }
-    int SqlConnPool::GetFreeConnCount(){
-        std::lock_guard<std::mutex>  lock(mutex_);
-         return  freeCount_;
-    }
-    void SqlConnPool::ClosePool(){
-       
-        std::lock_guard<std::mutex> lock(mutex_);
-        while (!connQue_.empty()) {
-            auto item=connQue_.front();
-            connQue_.pop();
-            mysql_close(item);
+MYSQL_STMT* SqlConnPool::Connection::prepare(Statement& slot, std::string_view sql) {
+    if (!slot) {
+        Statement stmt(mysql_stmt_init(db.get()), mysql_stmt_close);
+        if (!stmt || mysql_stmt_prepare(stmt.get(), sql.data(), sql.size()) != 0) {
+            return nullptr;
         }
-        mysql_library_end();
-        sem_destroy(&semId_);
+        slot = std::move(stmt);
     }
-    void SqlConnPool::Init(const char* host, int port,
-              const char* user,const char* pwd, 
-              const char* dbName, int connSize){
-              assert(connSize > 0);
-              MAX_CONN_=connSize;
-            sem_init(&semId_,0,MAX_CONN_);
-             for(int i=0;i<connSize;i++)
-             {
-                  MYSQL* sql=nullptr;//null分配新地址，mysql*重置资源，未初始化可能会报错（有无全访问地址）
-            //       unsigned int timeout = 3;
-            //   mysql_options(sql, MYSQL_OPT_CONNECT_TIMEOUT, &timeout);
-                  sql=mysql_init(sql);
-                  if(!sql){
-                    LOG_ERROR("mysql init error");
-                   // ClosePool();
-                      return;
-                  }
-                  sql=mysql_real_connect(sql, host, user, pwd,dbName,port,nullptr,0);
-                  if(!sql){
-                    LOG_ERROR("mysql connect error");
-                   // ClosePool();
-                    return;
-                  }
-                 // std::lock_guard<std::mutex> lock(mutex_);
-                  connQue_.push(sql);
-             }
-            is_inited=true;
-              LOG_INFO("Connecting MySQL: host=%s, port=%d, user=%s, db=%s", host, port, user, dbName);
-            
-            //0代表线程间使用，1代表进程间使用
-            //MAX_CONN_代表
-            // 信号量值大于 0：减 1，然后继续执行；
-            // 信号量值等于 0：当前线程阻塞，等待其他线程增加信号量。
+    return slot.get();
+}
 
+std::shared_ptr<SqlConnPool::Connection> SqlConnPool::Acquire() {
+    if (!is_inited) {
+        return {};
     }
+    while (sem_wait(&semId_) != 0) {
+        if (errno != EINTR) {
+            return {};
+        }
+    }
+    std::unique_ptr<Connection> conn;
+    {
+        std::lock_guard lock(mutex_);
+        conn = std::move(connQue_.front());
+        connQue_.pop();
+    }
+    return {conn.release(), [this](Connection* item) {
+        {
+            std::lock_guard lock(mutex_);
+            connQue_.emplace(item);
+        }
+        sem_post(&semId_);
+    }};
+}
+
+std::shared_ptr<MYSQL> SqlConnPool::GetConn() {
+    auto conn = Acquire();
+    if (!conn) {
+        return {};
+    }
+    MYSQL* db = conn->db.get();
+    return {std::move(conn), db};
+}
+
+int SqlConnPool::GetFreeConnCount() {
+    std::lock_guard lock(mutex_);
+    return static_cast<int>(connQue_.size());
+}
+
+void SqlConnPool::ClosePool() {
+    std::lock_guard lock(mutex_);
+    while (!connQue_.empty()) {
+        connQue_.pop();
+    }
+    mysql_library_end();
+    sem_destroy(&semId_);
+}
+
+void SqlConnPool::Init(const char* host, int port, const char* user, const char* pwd,
+                       const char* dbName, int connSize) {
+    assert(connSize > 0);
+    sem_init(&semId_, 0, connSize);
+    for (int i = 0; i < connSize; ++i) {
+        auto conn = std::make_unique<Connection>();
+        conn->db.reset(mysql_init(nullptr));
+        if (!conn->db || !mysql_real_connect(conn->db.get(), host, user, pwd, dbName,
+                                              port, nullptr, 0)) {
+            LOG_ERROR("mysql connect error");
+            return;
+        }
+        connQue_.push(std::move(conn));
+    }
+    is_inited = true;
+    LOG_INFO("Connecting MySQL: host=%s, port=%d, user=%s, db=%s", host, port, user, dbName);
+}

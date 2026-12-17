@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <fcntl.h>
 #include <filesystem>
 #include <iomanip>
@@ -399,16 +400,16 @@ Upload UploadFile::handle_upload_file(Buffer& readBuff_){
             }
         }
     };
-    auto mysql_ = SqlConnPool::Instance()->GetConn();
+    auto mysql_ = SqlConnPool::Instance()->Acquire();
     if (!mysql_ || user_id == static_cast<size_t>(-1)) {
         log_retained("upload setup", mysql_ ? "invalid user" : "no database connection");
         return false;
     }
 
-    MYSQL* connection = mysql_.get();
+    MYSQL* connection = mysql_->db.get();
     const std::string content_hash = object.path.filename().string();
     const std::string& storage_path = object.key;
-    const std::string file_name = get_filename();
+    auto& file_name = get_filename();
 
     if (mysql_query(connection, "START TRANSACTION") != 0) {
         log_retained("START TRANSACTION", mysql_error(connection));
@@ -434,29 +435,24 @@ Upload UploadFile::handle_upload_file(Buffer& readBuff_){
     const bool inserted = mysql_affected_rows(connection) == 1;
     // 新对象返回自增 ID；重复对象通过 LAST_INSERT_ID(object_id)
     // 返回已有对象的 ID。
-    std::uint64_t object_id =
-        static_cast<std::uint64_t>(mysql_insert_id(connection));
-    const std::string file_sql =
-        "INSERT INTO `file` (user_id, file_name, object_id) "
-        "VALUES (" + std::to_string(user_id) + ", ?, " +
-        std::to_string(object_id) + ")";
-
-    std::unique_ptr<MYSQL_STMT, decltype(&mysql_stmt_close)> file_stmt(
-        mysql_stmt_init(connection), mysql_stmt_close);
-
-    unsigned long file_name_len =
-        static_cast<unsigned long>(file_name.size());
-
-    MYSQL_BIND file_param{};
-    file_param.buffer_type = MYSQL_TYPE_STRING;
-    file_param.buffer = const_cast<char*>(file_name.data());
-    file_param.buffer_length = file_name_len;
-    file_param.length = &file_name_len;
+    std::uint64_t object_id = mysql_insert_id(connection);
+    std::uint64_t uid = user_id;
+    auto* file_stmt = mysql_->prepare(mysql_->insertFile,
+        "INSERT INTO `file` (user_id, file_name, object_id) VALUES (?, ?, ?)");
+    MYSQL_BIND params[3]{};
+    params[0].buffer_type = MYSQL_TYPE_LONGLONG;
+    params[0].buffer = &uid;
+    params[0].is_unsigned = true;
+    params[1].buffer_type = MYSQL_TYPE_STRING;
+    params[1].buffer = file_name.data();
+    params[1].buffer_length = file_name.size();
+    params[2].buffer_type = MYSQL_TYPE_LONGLONG;
+    params[2].buffer = &object_id;
+    params[2].is_unsigned = true;
 
     const bool file_ok = object_id != 0 && file_stmt &&
-        mysql_stmt_prepare(file_stmt.get(), file_sql.c_str(), file_sql.size()) == 0 &&
-        mysql_stmt_bind_param(file_stmt.get(), &file_param) == 0 &&
-        mysql_stmt_execute(file_stmt.get()) == 0;
+        mysql_stmt_bind_param(file_stmt, params) == 0 &&
+        mysql_stmt_execute(file_stmt) == 0;
 
     if (!file_ok) {
         if (mysql_rollback(connection) != 0) {
@@ -483,81 +479,42 @@ std::optional<std::vector<FileListItem>> UploadFile::list_files(
         return std::nullopt;
     }
 
+    // Only the numeric user ID from the session is interpolated.
     const std::string sql =
         "SELECT f.file_id,f.file_name,o.file_size "
         "FROM `file` AS f JOIN object AS o ON o.object_id=f.object_id "
-        "WHERE f.user_id=? ORDER BY f.file_id DESC;";
-    std::shared_ptr<MYSQL_STMT> stmt(
-        mysql_stmt_init(mysql.get()),
-        [](MYSQL_STMT* value) {
-            if (value) {
-                mysql_stmt_close(value);
-            }
-        });
-    if (!stmt) {
+        "WHERE f.user_id=" + std::to_string(current_user_id) + " ORDER BY f.file_id DESC";
+    if (mysql_query(mysql.get(), sql.c_str()) != 0) {
         return std::nullopt;
     }
-
-    std::uint64_t user_id_value = current_user_id;
-    MYSQL_BIND param{};
-    param.buffer_type = MYSQL_TYPE_LONGLONG;
-    param.buffer = &user_id_value;
-    param.is_unsigned = true;
-
-    if (mysql_stmt_prepare(stmt.get(), sql.data(),
-                           static_cast<unsigned long>(sql.size())) != 0 ||
-        mysql_stmt_bind_param(stmt.get(), &param) != 0 ||
-        mysql_stmt_execute(stmt.get()) != 0) {
-        return std::nullopt;
-    }
-
-    std::uint64_t file_id_value = 0;
-    std::array<char, 1021> file_name{};
-    unsigned long file_name_length = 0;
-    std::uint64_t file_size_value = 0;
-    MYSQL_BIND result[3]{};
-    result[0].buffer_type = MYSQL_TYPE_LONGLONG;
-    result[0].buffer = &file_id_value;
-    result[0].is_unsigned = true;
-    result[1].buffer_type = MYSQL_TYPE_STRING;
-    result[1].buffer = file_name.data();
-    result[1].buffer_length = file_name.size();
-    result[1].length = &file_name_length;
-    result[2].buffer_type = MYSQL_TYPE_LONGLONG;
-    result[2].buffer = &file_size_value;
-    result[2].is_unsigned = true;
-
-    if (mysql_stmt_bind_result(stmt.get(), result) != 0 ||
-        mysql_stmt_store_result(stmt.get()) != 0) {
+    std::unique_ptr<MYSQL_RES, decltype(&mysql_free_result)> result(
+        mysql_store_result(mysql.get()), mysql_free_result);
+    if (!result) {
         return std::nullopt;
     }
 
     std::vector<FileListItem> files;
-    for (;;) {
-        const int fetch_result = mysql_stmt_fetch(stmt.get());
-        if (fetch_result == MYSQL_NO_DATA) {
-            break;
-        }
-        if (fetch_result != 0) {
-            return std::nullopt;
-        }
+    files.reserve(mysql_num_rows(result.get()));
+    while (MYSQL_ROW row = mysql_fetch_row(result.get())) {
         files.push_back(FileListItem{
-            file_id_value,
-            std::string(file_name.data(), file_name_length),
-            file_size_value});
+            std::strtoull(row[0], nullptr, 10),
+            std::string(row[1], mysql_fetch_lengths(result.get())[1]),
+            std::strtoull(row[2], nullptr, 10)});
     }
     return files;
 }
 
 bool UploadFile::delete_file(std::size_t current_user_id,
                              std::uint64_t requested_file_id) {
+    const auto file_id = std::to_string(requested_file_id);
+    const auto owner_id = std::to_string(current_user_id);
+    const std::string target =
+        " FROM `file` f JOIN object o ON o.object_id=f.object_id"
+        " WHERE f.file_id=" + file_id + " AND f.user_id=" + owner_id;
     std::string hash;
     {
         auto lookup = SqlConnPool::Instance()->GetConn();
-        const std::string query =
-            "SELECT o.content_hash FROM object o JOIN file f ON f.object_id=o.object_id "
-            "WHERE f.file_id=" + std::to_string(requested_file_id) +
-            " AND f.user_id=" + std::to_string(current_user_id);
+        const auto query = "SELECT o.content_hash" + target;
         if (!lookup || mysql_query(lookup.get(), query.c_str()) != 0) {
             return false;
         }
@@ -569,6 +526,7 @@ bool UploadFile::delete_file(std::size_t current_user_id,
         }
         hash.assign(row[0], mysql_fetch_lengths(result.get())[0]);
     }
+
     std::lock_guard lock(ObjectMutex(hash));
     auto mysql = SqlConnPool::Instance()->GetConn();
     if (!mysql) {
@@ -579,132 +537,39 @@ bool UploadFile::delete_file(std::size_t current_user_id,
         return false;
     }
 
-    std::uint64_t user_id_value = current_user_id;
-    const std::string select_sql =
-        "SELECT f.object_id,o.storage_path,o.ref_count "
-        "FROM `file` AS f JOIN object AS o ON o.object_id=f.object_id "
-        "WHERE f.file_id=? AND f.user_id=? FOR UPDATE;";
-    std::unique_ptr<MYSQL_STMT, decltype(&mysql_stmt_close)> stmt(
-        mysql_stmt_init(connection), mysql_stmt_close);
-    if (!stmt) {
+    // The initial lookup only chose the lock. Re-read the current row under it.
+    const auto select_sql =
+        "SELECT f.object_id,o.storage_path,o.ref_count" + target + " FOR UPDATE";
+    if (mysql_query(connection, select_sql.c_str()) != 0) {
         mysql_rollback(connection);
         return false;
     }
-
-    MYSQL_BIND select_params[2]{};
-    select_params[0].buffer_type = MYSQL_TYPE_LONGLONG;
-    select_params[0].buffer = &requested_file_id;
-    select_params[0].is_unsigned = true;
-    select_params[1].buffer_type = MYSQL_TYPE_LONGLONG;
-    select_params[1].buffer = &user_id_value;
-    select_params[1].is_unsigned = true;
-    if (mysql_stmt_prepare(stmt.get(), select_sql.data(),
-                           static_cast<unsigned long>(select_sql.size())) != 0 ||
-        mysql_stmt_bind_param(stmt.get(), select_params) != 0 ||
-        mysql_stmt_execute(stmt.get()) != 0) {
+    std::unique_ptr<MYSQL_RES, decltype(&mysql_free_result)> result(
+        mysql_store_result(connection), mysql_free_result);
+    MYSQL_ROW row = result ? mysql_fetch_row(result.get()) : nullptr;
+    if (!row) {
         mysql_rollback(connection);
         return false;
     }
-
-    std::uint64_t object_id = 0;
-    std::array<char, 513> storage_path_buffer{};
-    unsigned long storage_path_length = 0;
-    std::uint64_t ref_count = 0;
-    MYSQL_BIND select_result[3]{};
-    select_result[0].buffer_type = MYSQL_TYPE_LONGLONG;
-    select_result[0].buffer = &object_id;
-    select_result[0].is_unsigned = true;
-    select_result[1].buffer_type = MYSQL_TYPE_STRING;
-    select_result[1].buffer = storage_path_buffer.data();
-    select_result[1].buffer_length = storage_path_buffer.size();
-    select_result[1].length = &storage_path_length;
-    select_result[2].buffer_type = MYSQL_TYPE_LONGLONG;
-    select_result[2].buffer = &ref_count;
-    select_result[2].is_unsigned = true;
-    if (mysql_stmt_bind_result(stmt.get(), select_result) != 0 ||
-        mysql_stmt_store_result(stmt.get()) != 0 ||
-        mysql_stmt_fetch(stmt.get()) != 0 ||
-        storage_path_length > storage_path_buffer.size() ||
-        ref_count == 0) {
-        mysql_rollback(connection);
-        return false;
-    }
+    const auto object_id = std::strtoull(row[0], nullptr, 10);
+    const auto ref_count = std::strtoull(row[2], nullptr, 10);
     const auto object_path = FileRouter::Instance().ResolveObject(
-        std::string_view(storage_path_buffer.data(), storage_path_length));
-    if (object_path.empty() || object_path.filename() != hash) {
+        std::string_view(row[1], mysql_fetch_lengths(result.get())[1]));
+    if (ref_count == 0 || object_path.empty() || object_path.filename() != hash) {
         mysql_rollback(connection);
         return false;
     }
-    stmt.reset();
 
-    const std::string delete_share_sql =
-        "DELETE FROM share WHERE file_id=?;";
-    stmt.reset(mysql_stmt_init(connection));
-    if (!stmt) {
-        mysql_rollback(connection);
-        return false;
-    }
-    MYSQL_BIND file_id_param{};
-    file_id_param.buffer_type = MYSQL_TYPE_LONGLONG;
-    file_id_param.buffer = &requested_file_id;
-    file_id_param.is_unsigned = true;
-    if (mysql_stmt_prepare(stmt.get(), delete_share_sql.data(),
-                           static_cast<unsigned long>(delete_share_sql.size())) != 0 ||
-        mysql_stmt_bind_param(stmt.get(), &file_id_param) != 0 ||
-        mysql_stmt_execute(stmt.get()) != 0) {
-        mysql_rollback(connection);
-        return false;
-    }
-    stmt.reset();
-
-    const std::string delete_file_sql =
-        "DELETE FROM `file` WHERE file_id=? AND user_id=?;";
-    stmt.reset(mysql_stmt_init(connection));
-    if (!stmt) {
-        mysql_rollback(connection);
-        return false;
-    }
-    MYSQL_BIND delete_file_params[2]{};
-    delete_file_params[0] = file_id_param;
-    delete_file_params[1].buffer_type = MYSQL_TYPE_LONGLONG;
-    delete_file_params[1].buffer = &user_id_value;
-    delete_file_params[1].is_unsigned = true;
-    if (mysql_stmt_prepare(stmt.get(), delete_file_sql.data(),
-                           static_cast<unsigned long>(delete_file_sql.size())) != 0 ||
-        mysql_stmt_bind_param(stmt.get(), delete_file_params) != 0 ||
-        mysql_stmt_execute(stmt.get()) != 0 ||
-        mysql_stmt_affected_rows(stmt.get()) != 1) {
-        mysql_rollback(connection);
-        return false;
-    }
-    stmt.reset();
-
-    std::string object_sql;
-    if (ref_count > 1) {
-        object_sql =
-            "UPDATE object SET ref_count=ref_count-1 "
-            "WHERE object_id=? AND ref_count=?;";
-    } else {
-        object_sql =
-            "DELETE FROM object WHERE object_id=? AND ref_count=1;";
-    }
-    stmt.reset(mysql_stmt_init(connection));
-    if (!stmt) {
-        mysql_rollback(connection);
-        return false;
-    }
-    MYSQL_BIND object_params[2]{};
-    object_params[0].buffer_type = MYSQL_TYPE_LONGLONG;
-    object_params[0].buffer = &object_id;
-    object_params[0].is_unsigned = true;
-    object_params[1].buffer_type = MYSQL_TYPE_LONGLONG;
-    object_params[1].buffer = &ref_count;
-    object_params[1].is_unsigned = true;
-    if (mysql_stmt_prepare(stmt.get(), object_sql.data(),
-                           static_cast<unsigned long>(object_sql.size())) != 0 ||
-        mysql_stmt_bind_param(stmt.get(), object_params) != 0 ||
-        mysql_stmt_execute(stmt.get()) != 0 ||
-        mysql_stmt_affected_rows(stmt.get()) != 1) {
+    const auto delete_shares = "DELETE FROM share WHERE file_id=" + file_id;
+    const auto delete_link =
+        "DELETE FROM `file` WHERE file_id=" + file_id + " AND user_id=" + owner_id;
+    std::string change_object = ref_count == 1
+        ? "DELETE FROM object" : "UPDATE object SET ref_count=ref_count-1";
+    change_object += " WHERE object_id=" + std::to_string(object_id) +
+                     " AND ref_count=" + std::to_string(ref_count);
+    if (mysql_query(connection, delete_shares.c_str()) != 0 ||
+        mysql_query(connection, delete_link.c_str()) != 0 || mysql_affected_rows(connection) != 1 ||
+        mysql_query(connection, change_object.c_str()) != 0 || mysql_affected_rows(connection) != 1) {
         mysql_rollback(connection);
         return false;
     }

@@ -61,57 +61,49 @@ size_t& Download::get_userid(){
    return user_id;
 }
 DownloadResult   Download::openfile(){
-      auto sql=SqlConnPool::Instance()->GetConn();
-     if (!sql ) {
-       return DownloadResult::Error;
-     }
-       std::string query="SELECT file_size,storage_path from object "
-                         "where object_id=("
-                        " SELECT object_id from file where  user_id="+std::to_string(user_id)+" and file_name=?)";
-        std::unique_ptr<MYSQL_STMT, decltype(&mysql_stmt_close)> stmt(
-            mysql_stmt_init(sql.get()), mysql_stmt_close);
-        if (!stmt) {
-              return DownloadResult::Error;
-        }
-        //先init，然后初始化语句，然后绑定参数再执行
-        unsigned long file_name_len =
-        static_cast<unsigned long>(filename.size());
+    auto conn = SqlConnPool::Instance()->Acquire();
+    if (!conn) {
+        return DownloadResult::Error;
+    }
+    auto* stmt = conn->prepare(conn->download,
+        "SELECT o.file_size,o.storage_path FROM `file` f "
+        "JOIN object o ON o.object_id=f.object_id WHERE f.user_id=? AND f.file_name=?");
+    if (!stmt) {
+        return DownloadResult::Error;
+    }
 
-     MYSQL_BIND file_param{};
-    file_param.buffer_type = MYSQL_TYPE_STRING;
-    file_param.buffer = const_cast<char*>(filename.data());
-    file_param.buffer_length = file_name_len;
-    file_param.length = &file_name_len;
+    std::uint64_t uid = user_id;
+    MYSQL_BIND params[2]{};
+    params[0].buffer_type = MYSQL_TYPE_LONGLONG;
+    params[0].is_unsigned = true;
+    params[0].buffer = &uid;
+    params[1].buffer_type = MYSQL_TYPE_STRING;
+    params[1].buffer = filename.data();
+    params[1].buffer_length = filename.size();
 
-         bool file_ok =
-        mysql_stmt_prepare(stmt.get(), query.c_str(),
-                           static_cast<unsigned long>(query.size())) == 0 &&
-        mysql_stmt_bind_param(stmt.get(), &file_param) == 0 &&
-        mysql_stmt_execute(stmt.get()) == 0;
+    std::uint64_t file_size_db = 0;
+    std::array<char, 84> storage_key{};
+    unsigned long storage_key_length = 0;
+    MYSQL_BIND result[2]{};
+    result[0].buffer_type = MYSQL_TYPE_LONGLONG;
+    result[0].buffer = &file_size_db;
+    result[0].is_unsigned = true;
+    result[1].buffer_type = MYSQL_TYPE_STRING;
+    result[1].buffer = storage_key.data();
+    result[1].buffer_length = storage_key.size();
+    result[1].length = &storage_key_length;
 
-        if (!file_ok) {
-           return DownloadResult::Error;
-         }
-     MYSQL_BIND result[2]{};
-     std::uint64_t file_size_db = 0;
-     
-     result[0].buffer_type = MYSQL_TYPE_LONGLONG;
-     result[0].buffer = &file_size_db;
-     result[0].is_unsigned = true;
-
-     std::array<char, 84> storage_key{};
-     unsigned long storage_key_length = 0;
-     result[1].buffer_type = MYSQL_TYPE_STRING;
-     result[1].buffer = storage_key.data();
-     result[1].buffer_length = storage_key.size();
-     result[1].length = &storage_key_length;
-
-     if (mysql_stmt_bind_result(stmt.get(), result) != 0 ||
-         mysql_stmt_store_result(stmt.get()) != 0 ||
-         mysql_stmt_fetch(stmt.get()) != 0 || storage_key_length > storage_key.size()) {
-         return DownloadResult::Error;
-     }
-     stmt.reset();
+    if (mysql_stmt_bind_param(stmt, params) != 0 ||
+        mysql_stmt_bind_result(stmt, result) != 0 ||
+        mysql_stmt_execute(stmt) != 0) {
+        return DownloadResult::Error;
+    }
+    const int fetched = mysql_stmt_fetch(stmt);
+    if (mysql_stmt_free_result(stmt) != 0 || fetched != 0 ||
+        storage_key_length > storage_key.size()) {
+        return DownloadResult::Error;
+    }
+    conn.reset();
      const auto file_path = FileRouter::Instance().ResolveObject(
          std::string_view(storage_key.data(), storage_key_length));
      if (file_path.empty()) {

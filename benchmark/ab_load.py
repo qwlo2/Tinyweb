@@ -101,6 +101,31 @@ def upload(conn, cookie, name, payload, key, slow=False):
     request(conn, "/file", cookie, body, f"multipart/form-data; boundary={BOUNDARY}", slow=slow)
 
 
+def check_file_bindings(port, cookie):
+    """Exercise the same SQL handles with changing owners, names and result sizes."""
+    other = register(port, 1)
+    conn = HTTPConnection(HOST, port, timeout=15)
+    try:
+        items = [(cookie, "owner's.bin", b"first"),
+                 (other, "owner's.bin", b"other" * 1000),
+                 (cookie, "b.bin", b"short")]
+        for owner, name, data in items:
+            upload(conn, owner, name, data, b"")
+        for _ in range(4):
+            for owner, name, data in items:
+                if request(conn, "/file/" + name, owner)[0] != data:
+                    raise ValueError("download returned the wrong owner's file or stale data")
+        for owner in (cookie, other):
+            files = json.loads(request(conn, "/file", owner)[0])["files"]
+            if {f["file_name"] for f in files} != {n for u, n, _ in items if u == owner}:
+                raise ValueError("file list did not match the current owner")
+            for item in files:
+                form = urlencode({"file_id": item["file_id"]}).encode()
+                request(conn, "/file/delete", owner, [form])
+    finally:
+        conn.close()
+
+
 def check_share(port, cookie):
     """Exercise the DB response and the handoff from sharing to the file pool."""
     conn = HTTPConnection(HOST, port, timeout=15)

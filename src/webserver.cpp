@@ -25,15 +25,13 @@
 WebServer::WebServer(
         int port, int trigMode, int timeoutMS, int nums,bool OptLinger,const char* ip_,
         int sqlPort, const char* sqlUser, const  char* sqlPwd, 
-        const char* dbName, const char* db_,int connPoolNum, int threadioNum_,int threadarNum_,
+        const char* dbName, const char* db_, PoolSizes sizes,
         bool openLog, int logLevel, int logQueSize):port_(port), openLinger_(OptLinger), timeoutMS_(timeoutMS), isClose_(false),
             timer_(std::make_unique<HeapTimer> ()),
             epoller_(std::make_unique<Epoller>()){
 
             db=std::move(std::move(db_));
-            threadionums=threadioNum_;
-            threadarnums=threadarNum_;
-            threadDbnums=connPoolNum;
+            pools = sizes;
             sqlport=sqlPort;
             ip=ip_;
           const auto& resources = FileRouter::Instance().Resources().native();
@@ -69,18 +67,16 @@ WebServer::WebServer(
           };
           StaticFileCache::Instance().Preload(resources, hotStaticFiles);
           //redis的启动
-          Session::Intense()->Init("127.0.0.1",6379,threadarNum_);
+          Session::Intense()->Init("127.0.0.1",6379,pools.redisConnections);
           if(openLog) {
              Log::Instance()->init(logLevel, logQueSize);
           }
           //Instance()->Init和InitSocket_()都用了log，因此要先
           if (db=="LSM") {
-             lsmconnpool::Instance()->Init(ip_,sqlPort,connPoolNum);
+             lsmconnpool::Instance()->Init(ip_,sqlPort,pools.sqlConnections);
           }else {
-            SqlConnPool::Instance()->Init(ip_,sqlPort,sqlUser,sqlPwd,dbName,connPoolNum);
+            SqlConnPool::Instance()->Init(ip_,sqlPort,sqlUser,sqlPwd,dbName,pools.sqlConnections);
           }
-          //SqlConnPool::Instance()->Init("192.168.1.6",sqlPort,sqlUser,sqlPwd,dbName,connPoolNum);
-         // lsmconnpool::Instance()->Init("192.168.1.6",sqlPort,connPoolNum);
 
           InitEventMode_(trigMode);
           //主从reactor
@@ -106,7 +102,9 @@ WebServer::WebServer(
                             (connEvent_ & EPOLLET ? "ET": "LT"));
             LOG_INFO("LogSys level: %d", logLevel);
             LOG_INFO("srcDir: %s", HttpConn::srcDir);
-            LOG_INFO("SqlConnPool num: %d, ThreadioPool num: %d,ThreadarPool num: %d", connPoolNum, threadioNum_,threadarNum_);
+            LOG_INFO("Connections: SQL=%d Redis=%d, threads: IO=%d DB=%d file=%d",
+                     pools.sqlConnections, pools.redisConnections, pools.ioThreads,
+                     pools.dbThreads, pools.fileThreads);
           }
         }
   //linger是残留的意思，当tcp关闭，open这个，会在一段时间后再关闭（发送数据）
@@ -116,7 +114,6 @@ WebServer::WebServer(
         isClose_=true;
         //close(listenFd_);
         ThreadPool::init_Db()->stop();
-       // ThreadPool::init_Argon2id()->stop();
         ThreadPool::init_io()->stop();
         ThreadPool::init_File()->stop();
         loop->stop();

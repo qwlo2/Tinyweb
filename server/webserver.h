@@ -11,22 +11,22 @@
 //非阻塞连接用select或者poll
 class WebServer {
 public:
-    // WebServer(
-    //     int port, int trigMode, int timeoutMS,int nums ,bool OptLinger, 
-    //     int sqlPort, const char* sqlUser, const  char* sqlPwd, 
-    //     const char* dbName, int connPoolNum, int threadNum,
-    //     bool openLog, int logLevel, int logQueSize);
-WebServer(
+    struct PoolSizes {
+        int sqlConnections;
+        int redisConnections;
+        int ioThreads;
+        int dbThreads;
+        int fileThreads;
+    };
+    WebServer(
         int port, int trigMode, int timeoutMS,int nums ,bool OptLinger, const char* ip,
         int sqlPort, const char* sqlUser, const  char* sqlPwd, 
-        const char* dbName,const char* db, int connPoolNum, int threadioNum,int threadarNum,
+        const char* dbName,const char* db, PoolSizes sizes,
         bool openLog, int logLevel, int logQueSize);
     ~WebServer();
     void Start();
    inline static std::string db{};
-   inline static int  threadionums{0};
-  inline static int  threadarnums{0};
-  inline static int threadDbnums{0};
+   inline static PoolSizes pools{};
    inline static int sqlport{0};
    inline static const char* ip{""};
   // int webserver::db{};

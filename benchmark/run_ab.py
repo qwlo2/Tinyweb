@@ -18,7 +18,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import ab_env as env
-from ab_load import BATCH, READ, MIB, batch, check_pipeline, check_share, prepare, reads, register
+from ab_load import (BATCH, READ, MIB, batch, check_file_bindings, check_pipeline,
+                     check_share, prepare, reads, register)
 from ab_report import report
 from run_benchmark import (ResourceSampler, detect_cpu_model, parse_positive_int_list,
                            read_process_sample)
@@ -155,7 +156,13 @@ def verify_objects(sock, root, case, count):
         raise RuntimeError("上传内容去重结果不符")
 
 
-def trial(args, spec, pid, root, port, out):
+def statement_counts(sock):
+    result = env.query(sock, "SHOW GLOBAL STATUS WHERE Variable_name IN "
+                             "('Com_stmt_prepare','Com_stmt_execute','Com_stmt_close')")
+    return {name: int(value) for name, value in (line.split() for line in result.splitlines())}
+
+
+def trial(args, spec, pid, root, port, out, sock):
     case, workers, size = spec["case"], spec["workers"], spec["size"]
     users = min(workers, 4) if case in ("duplicate", "mixed") else 1
     cookies, payload, path = prepare(port, case, users, size, root)
@@ -170,6 +177,7 @@ def trial(args, spec, pid, root, port, out):
     warm = load(True)
     if warm["failed_requests"] or not warm["successful_requests"]:
         raise RuntimeError(f"预热失败 {out}")
+    before = statement_counts(sock)
     with diagnostic(args.mode, pid, out):
         sampler = ResourceSampler(pid, True, .1)
         sampler.start()
@@ -188,6 +196,8 @@ def trial(args, spec, pid, root, port, out):
     if sampler.error:
         raise RuntimeError(sampler.error)
     row.update(metrics)
+    after = statement_counts(sock)
+    row["mysql_statements"] = {name: after[name] - value for name, value in before.items()}
     row["cpu_avg_percent"] = cpu_time * 100 / elapsed if cpu_time else None
     row["cpu_ms_per_op"] = 1000 * cpu_time / row["successful_requests"] if cpu_time and row["successful_requests"] else None
     if args.mode == "strace":
@@ -218,10 +228,11 @@ def run(args, plan, result, meta, tmp):
             with env.server(binary, tmp, result / f"server-{label}.log", port, sock) as (_, root):
                 token = register(port, 0)
                 env.lifecycle(f"http://{env.HOST}:{port}", token, root, sock, result / f"gate-{label}.log")
+                check_file_bindings(port, token)
                 check_share(port, token)
                 check_pipeline(port, token)
                 with (result / f"gate-{label}.log").open("a") as stream:
-                    stream.write("share download, slow static write, pipelined file list and close passed\n")
+                    stream.write("file owner isolation, share download, slow static write, pipelined file list and close passed\n")
         for spec in plan:
             out = result / spec["id"]
             print(out.name, flush=True)
@@ -232,7 +243,7 @@ def run(args, plan, result, meta, tmp):
                     raise RuntimeError("临时目录空间不足，缩小文件大小或批次，或切换 TMPDIR")
             with env.server(binaries[spec["version"]], tmp, out / "server.log", port, sock,
                             args.mode == "strace") as (pid, root):
-                row = trial(args, spec, pid, root, port, out)
+                row = trial(args, spec, pid, root, port, out, sock)
                 if not row["failed_requests"] and row["successful_requests"]:
                     verify_objects(sock, root, spec["case"], args.count + spec["workers"])
                 with (result / "runs.jsonl").open("a") as stream:

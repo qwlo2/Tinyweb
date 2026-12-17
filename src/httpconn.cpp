@@ -78,10 +78,13 @@ std::string MakeFilesJson(const std::vector<FileListItem>& files) {
             json.push_back(',');
         }
         first = false;
-        json += "{\"file_id\":" + std::to_string(file_item.file_id) +
-                ",\"file_name\":\"" + JsonEscape(file_item.file_name) +
-                "\",\"file_size\":" + std::to_string(file_item.file_size) +
-                "}";
+        json += "{\"file_id\":";
+        json += std::to_string(file_item.file_id);
+        json += ",\"file_name\":\"";
+        json += JsonEscape(file_item.file_name);
+        json += "\",\"file_size\":";
+        json += std::to_string(file_item.file_size);
+        json += '}';
     }
     json += "]}";
     return json;

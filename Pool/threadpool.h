@@ -103,20 +103,16 @@ ThreadPool(ThreadPool&&) = default;
           }
         }
     }
-    // static ThreadPool* init_Argon2id(){
-    //     static  ThreadPool pool(WebServer::threadarnums);
-    //     return  &pool;
-    // }
     static ThreadPool* init_io(){
-        static  ThreadPool pool(WebServer::threadionums);
+        static ThreadPool pool(WebServer::pools.ioThreads);
         return  &pool;
     }
     static ThreadPool* init_Db(){
-        static  ThreadPool pool(WebServer::threadDbnums);
+        static ThreadPool pool(WebServer::pools.dbThreads);
         return  &pool;
     }
     static ThreadPool* init_File(){
-        static  ThreadPool pool(WebServer::threadionums);
+        static ThreadPool pool(WebServer::pools.fileThreads);
         return  &pool;
     }
 };
