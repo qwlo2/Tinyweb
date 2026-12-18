@@ -148,7 +148,7 @@ HttpConn::~HttpConn(){
 }
 //因为要fd复用，因此单独一个init函数
 void HttpConn::init(int sockFd, const sockaddr_in& addr){
-    assert(sockFd>0);
+    assert(sockFd >= 0);
     //userCount++;
        fd_=sockFd;
        addr_=addr;

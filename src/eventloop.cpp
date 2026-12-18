@@ -376,7 +376,7 @@ bool eventloop::initsock(){
     return true;
 }
  void eventloop::AddClient_(int fd, sockaddr_in addr){
-         assert(fd>0);
+         assert(fd >= 0);
         // httpcoon[fd]=std::make_shared<HttpConn>();
         //改为httpconn后应该连接只需要清理资源，但不用重复创建资源
          std::shared_ptr<HttpConn> conn;
