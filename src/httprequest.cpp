@@ -475,7 +475,6 @@ const std::string& HttpRequest::route_token() const {
 }
  void HttpRequest::ParseRoute_(){
      // route_ = RouteType::Normal;
-    route_token_.clear();
 
     switch (method_) {
 
@@ -583,13 +582,6 @@ const std::string& HttpRequest::route_token() const {
     // * /share/<token>/<action>
 
     if (slash == 0 || slash + 1 >= rest.size()) {
-        return;
-    }
-
-    // 禁止：
-    // /share/token/verify/xxx
-    // /share/token/download/xxx
-    if (rest.find('/', slash + 1) != std::string_view::npos) {
         return;
     }
 
