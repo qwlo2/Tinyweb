@@ -166,7 +166,7 @@ void HttpConn::init(int sockFd, const sockaddr_in& addr){
 
        std::memset(iov_,0,sizeof(iov_));
        isClose_=false;
-       LOG_INFO("Client[%d](%s:%d) in,usercout:%d",fd_,GetIP(),addr_.sin_port,(int)userCount);
+       LOG_INFO("Client[%d](%s:%d) initialized,usercout:%d",fd_,GetIP(),addr_.sin_port,(int)userCount);
 }
 
 

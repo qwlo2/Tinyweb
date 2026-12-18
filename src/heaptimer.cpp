@@ -148,15 +148,7 @@ void HeapTimer::tick(){//处理所有到时fd
 //     del_(0);
 // }
 
-int HeapTimer::GetNextTick(){//获取wait的时间
-      tick();
-      int res=-1;//一直阻塞
-     if(!ref_.empty()){
-         //res=std::chrono::duration_cast<MS>(heap_[0].expires-Clock::now()).count();
-         res=slot_time-temp_time;
-         if(res<0){
-            res=0;//立即返回
-         }
-     }
-     return res;
+int HeapTimer::GetNextTick(){
+    tick();
+    return ref_.empty() ? -1 : slot_time - temp_time;
 }

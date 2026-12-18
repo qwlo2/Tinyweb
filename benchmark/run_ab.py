@@ -198,8 +198,8 @@ def trial(args, spec, pid, root, port, out, sock):
     row.update(metrics)
     after = statement_counts(sock)
     row["mysql_statements"] = {name: after[name] - value for name, value in before.items()}
-    row["cpu_avg_percent"] = cpu_time * 100 / elapsed if cpu_time else None
-    row["cpu_ms_per_op"] = 1000 * cpu_time / row["successful_requests"] if cpu_time and row["successful_requests"] else None
+    row["cpu_avg_percent"] = cpu_time * 100 / elapsed
+    row["cpu_ms_per_op"] = 1000 * cpu_time / row["successful_requests"] if row["successful_requests"] else None
     if args.mode == "strace":
         with (root / "trace").open(errors="replace") as trace:
             counts = traced_calls(trace, trace_start, trace_end)

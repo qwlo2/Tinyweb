@@ -26,29 +26,23 @@ class ThreadPool{
              explicit ThreadPool(int threadcout=std::thread::hardware_concurrency()):pool_(std::make_shared<Pool>()){
                for(int i=0;i<threadcout;i++)
                {//初始化捕捉（可直接初始化变量），（）可省略，detach(分离),thread对象与工作线程分离，主线程退出，后台线程自动退出
-                 threads.emplace_back(std::thread ([pool=pool_](){
-                               while(true)
-                               {
-                                   if(pool->Isclose){
-                                       break;
-                                   }
-                                   else {
-                                           std::function<void()> task;
-                                           {
-                                              std::unique_lock<std::mutex>  lock(pool->mutex_);
-                                              pool->cv.wait(lock,[pool](){
-                                                   return  !pool->tasks.empty()||pool->Isclose;
-                                              });
-                                                 if (pool->Isclose) {
-                                                       break;
-                                                 }
-                                               task=std::move(pool->tasks.front());
-                                               pool->tasks.pop();
-                                           }
-                                           task();
-                                        }
-                                }
-                   }))  ;
+                 threads.emplace_back([pool=pool_]() {
+                     while (true) {
+                         std::function<void()> task;
+                         {
+                             std::unique_lock<std::mutex> lock(pool->mutex_);
+                             pool->cv.wait(lock, [pool]() {
+                                 return !pool->tasks.empty() || pool->Isclose;
+                             });
+                             if (pool->Isclose) {
+                                 break;
+                             }
+                             task = std::move(pool->tasks.front());
+                             pool->tasks.pop();
+                         }
+                         task();
+                     }
+                 });
                }
       }
     //  bool empty(){

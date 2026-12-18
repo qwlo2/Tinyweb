@@ -17,10 +17,6 @@ const std::unordered_map<std::string,int >   HttpRequest::DEFAULT_HTML_TAG{
          {"/register.html",0} ,{"/login.html",1}
 };
  
-const std::unordered_set<std::string> HttpRequest::DEFAULT_HTML{
-    "register.html","login.html","index.html","welcome.html",
-      "video.html" ,"picture.html","file"
-};
 void HttpRequest::Init(){
     state_=PARSE_STATE::REQUEST_LINE;
     method_=HttpMethod::UNKNOWN;
@@ -326,20 +322,9 @@ bool HttpRequest::ParseContentLength_(const std::string& value, size_t& len) {
     return ec == std::errc{} && ptr == value.data() + value.size();
 }
 
-void HttpRequest::ParsePath_(){    
-    if(path_=="/"){
-        path_="/index.html";
-    }
-    else if (!DEFAULT_HTML.contains(path_)) {
-        return;
-    }else {
-         std::string tempPath = path_ + ".html";
-        for(auto &i:DEFAULT_HTML){
-              if("/"+i==tempPath){  
-                path_ = tempPath;
-                break;
-              }
-        }
+void HttpRequest::ParsePath_(){
+    if (path_ == "/") {
+        path_ = "/index.html";
     }
 }
  void HttpRequest::paraAuth(Auth& authuser){

@@ -2,7 +2,7 @@
 #include "log.h"
 
 Epoller::Epoller(int maxEvent):epollfd(epoll_create(5)),events_(maxEvent){
-    assert(epollfd>0&&events_.size()>0);
+    assert(epollfd >= 0 && events_.size() > 0);
 }
 
 Epoller::~Epoller(){

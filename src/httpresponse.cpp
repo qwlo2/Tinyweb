@@ -113,9 +113,9 @@ void HttpResponse::MakeResponse(Buffer& buff,responseResult sta) {
             file_ = std::move(result.file);
             code_ = 200;
         } else {
-            code_ = result.status == StaticFileStatus::Forbidden
-                ? 403
-                : 404;
+            code_ = result.status == StaticFileStatus::Forbidden ? 403
+                : result.status == StaticFileStatus::NotFound ? 404
+                : 500;
             ErrorHtml_();
         }
     } else {

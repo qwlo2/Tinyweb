@@ -164,7 +164,7 @@ def request_once(
             error_type="timeout",
             detail=str(exc) or "request timeout",
         )
-    except (ConnectionError, OSError, http.client.HTTPException) as exc:
+    except (OSError, http.client.HTTPException) as exc:
         return Result(
             stage=stage,
             username=username,

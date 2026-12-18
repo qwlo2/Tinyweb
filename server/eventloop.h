@@ -78,7 +78,7 @@ class eventloop{
         stopping=true;
         //此时可能wait，写eventfd，唤醒
         //main的为-1
-         if (wakeupfd>0) {
+         if (wakeupfd >= 0) {
          eventfd_t value=1;
         ::eventfd_write(wakeupfd,value);
          }

@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <arpa/inet.h>
-#include <cerrno>
 #include <netinet/in.h>
 #include <string>
 #include <sys/socket.h>
@@ -38,15 +37,10 @@ int lsm::lsm_quary(lsm *sql, const std::vector<std::string> &order) {
      int left=0;
     do {
       int ret = write(sql->getlsmfd(), tmp.data()+left, tmp.size()-left);
-      //只有当left==tmp.size()才成功，其他缓冲区满都失败
-      if (ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)&&(left==0||left!=tmp.size())) {
-         //left大于0是判断不是第一次发送就失败
+      if (ret <= 0) {
         return false;
-      } else if (ret > 0) {
-           left+=ret;
-      }else {
-         return false;
       }
+      left += ret;
     }while (left!=tmp.size());
     return  true;
 }
@@ -57,13 +51,10 @@ int lsm::lsm_put(lsm *sql, const std::vector<std::string> &order) {
    int left=0;
     do {
       int ret = write(sql->getlsmfd(), tmp.data()+left, tmp.size()-left);
-      if (ret < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)&&(left==0||left!=tmp.size())) {
+      if (ret <= 0) {
         return false;
-      } else if (ret > 0) {
-           left+=ret;
-      }else {
-         return false;
       }
+      left += ret;
     }while (left!=tmp.size());
    
     return  true;
@@ -73,10 +64,8 @@ int lsm::lsm_result_store(lsm* sql,LSM::lsm_result& result) {
       Buffer buf;
       int saveErrno=0;
       int ret=buf.ReadFd(sql->getlsmfd(),&saveErrno);
-      if (ret<0&&(saveErrno!=EAGAIN||saveErrno!=EWOULDBLOCK)) {
-              return false;
-      }else if(ret==0){
-         return false;
+      if (ret <= 0) {
+          return false;
       }
      
        result.result=std::move(sql->Respencoding(buf));   
@@ -91,7 +80,7 @@ bool lsm::lsm_result_free(LSM::lsm_result& result) {
 // 获取一行结果集
 LSM::lsm_row lsm::lsm_fecth_row(LSM::lsm_result& result){
       ++result.size;
-        if (result.size<result.result.size()&&!result.result.empty()) {
+        if (result.size<result.result.size()) {
              return  result.result[result.size];
         };
         return {};
@@ -119,7 +108,7 @@ std::vector<std::string> lsm::Respencoding(Buffer& buf) {
 }
 
 void lsm::connclose(lsm* &l) {
-     if (l->getlsmfd()>0) {
+     if (l->getlsmfd() >= 0) {
         close(l->getlsmfd());
      }
 }

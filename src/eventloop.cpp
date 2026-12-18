@@ -152,7 +152,7 @@ bool eventloop::isCurrentConnection(
 
 void eventloop::closeconn(int fd){
      auto it = httpcoon.find(fd);
-     if (it == httpcoon.end() || !it->second) {
+     if (it == httpcoon.end()) {
          return;
      }
      ep->DleFd(fd);
@@ -395,6 +395,10 @@ bool eventloop::initsock(){
         httpcoon[fd] = conn;
         //fd第一次被分发或者旧连接被使用
     }
+    if (!ep->AddFd(fd, EPOLLIN | event)) {
+        conn->Close();
+        return;
+    }
         if (timeoutMS>0) {
             //timer_->add(fd,timeoutMS_,std::bind(&WebServer::CloseConn_,this,&httpcoon[fd]));
            std::weak_ptr<HttpConn> weakConn = conn;
@@ -405,10 +409,7 @@ bool eventloop::initsock(){
                 }
             });
         }
-       if ( !ep->AddFd(fd,EPOLLIN|event)) {
-             httpcoon[fd]->Close();
-       }
-        LOG_INFO("Client[%d] in",httpcoon[fd]->GetFd());
+        LOG_INFO("Client[%d] in", conn->GetFd());
  }
  void eventloop::setdealconn(const std::function<void(int,sockaddr_in)>& cb){
     ac->setnewconnectioncallback(cb);

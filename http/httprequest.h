@@ -5,7 +5,6 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include "Auth.h"
 #include "buffer.h"
 #include "download.h"
@@ -126,7 +125,6 @@ private:
     size_t headerCount_;
     bool hasContentLength_;
 
-    static const std::unordered_set<std::string> DEFAULT_HTML;//set只有key，用来判断是否存在
     static const std::unordered_map<std::string, int> DEFAULT_HTML_TAG;//根据html找对应的业务
     static int ConverHex(char ch);
     

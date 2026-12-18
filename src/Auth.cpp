@@ -123,10 +123,10 @@ bool Auth::SqlQuary(){
         return stmt;
     };
     //登录
-     if(islogin){
+     if (islogin) {
         const char* query = "SELECT password FROM user WHERE username=? LIMIT 1";
-        MYSQL_STMT* stmt = prepare_stmt(query);
-        if(!stmt){
+        SqlConnPool::Connection::Statement stmt(prepare_stmt(query), mysql_stmt_close);
+        if (!stmt) {
             return false;
         }
 
@@ -134,31 +134,25 @@ bool Auth::SqlQuary(){
         unsigned long name_len = 0;
         bind_string(params[0], username, name_len);
 
-      //  std::string stored_hash;
-        if(!mysql_stmt_bind_param(stmt, params) && !mysql_stmt_execute(stmt)){
-            //缓冲区
-            char password_buf[ARGON2_ENCODED_LEN] = {0};
-            //这里不用bind_string是因为password_buf已经是char*
-            unsigned long password_len = 0;
-            MYSQL_BIND result[1];
-            std::memset(result, 0, sizeof(result));
-            result[0].buffer_type = MYSQL_TYPE_STRING;
-            result[0].buffer = password_buf;
-            result[0].buffer_length = sizeof(password_buf) - 1;
-            //返回的实际大小
-            result[0].length = &password_len;
-
-            if(!mysql_stmt_bind_result(stmt, result) && mysql_stmt_fetch(stmt) == 0){
-                //实际的大小小于缓冲区大小
-                if(password_len < sizeof(password_buf)){
-                   ar_hash_pwd.assign(password_buf, password_len);
-                }
-            }
+        if (mysql_stmt_bind_param(stmt.get(), params) != 0 ||
+            mysql_stmt_execute(stmt.get()) != 0) {
+            return false;
         }
-        mysql_stmt_close(stmt);
-      //  ar_hash_pwd
-      //这里只需判断查询是否成功
-        return ! ar_hash_pwd.empty() ;
+
+        char password_buf[ARGON2_ENCODED_LEN] = {};
+        unsigned long password_len = 0;
+        MYSQL_BIND result[1]{};
+        result[0].buffer_type = MYSQL_TYPE_STRING;
+        result[0].buffer = password_buf;
+        result[0].buffer_length = sizeof(password_buf) - 1;
+        result[0].length = &password_len;
+
+        if (mysql_stmt_bind_result(stmt.get(), result) != 0 ||
+            mysql_stmt_fetch(stmt.get()) != 0 || password_len >= sizeof(password_buf)) {
+            return false;
+        }
+        ar_hash_pwd.assign(password_buf, password_len);
+        return !ar_hash_pwd.empty();
     }
     //注册
     

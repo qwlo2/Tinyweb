@@ -81,7 +81,6 @@ void Buffer::Append(const std::string& str){
     Append(str.data(), str.size());
 }
 void Buffer::Append(const void* data, size_t len){
-     assert(data);
     Append(static_cast<const char*>(data),len);
 }
 void Buffer::Append(const Buffer& buff){
