@@ -41,7 +41,6 @@ public:
     void set_filed(const std::string& name,const std::string& filed);
     void set_filed(const char*& name,const char*& filed);
     std::string get_filed(const std::string& name);
-    std::string get_filed(const char*& name);
 private:
     void AddStateLine_(Buffer &buff,responseResult& sta);
     void AddHeader_(Buffer &buff,responseResult& sta);

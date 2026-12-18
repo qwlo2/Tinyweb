@@ -9,7 +9,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ab_env import replace_once, snapshot
-from ab_load import paced, upload
+from ab_load import batch, paced, upload
 from ab_report import aggregate, report
 from run_ab import arguments, matrix, traced_calls
 
@@ -46,6 +46,26 @@ class PairTests(unittest.TestCase):
         self.assertFalse(values["qps"]["overlap"])
         self.assertIsNone(values["client_cpu_percent"]["delta_pct"])
 
+    def test_mixed_report_uses_complete_stage_pairs_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            meta = dict(profile="full", mode="measure", baseline="test", state="complete",
+                        planned=2, rounds=1)
+            (out / "manifest.json").write_text(json.dumps(meta))
+            rows = [sample(v, 1, 100) | {"case": "mixed"} for v in "AB"]
+            (out / "runs.jsonl").write_text("\n".join(map(json.dumps, rows)))
+            for row in rows:
+                path = out / row["id"]
+                path.mkdir()
+                (path / "batch.stages.json").write_text(json.dumps(
+                    {"columns_ms": ["upload", "list"], "samples": [[1, 7], [3, 9]]}))
+                report(out)
+                summary = (out / "summary.csv").read_text()
+                if row["version"] == "A":
+                    self.assertNotIn("stage_", summary)
+            self.assertIn("stage_upload_mean_ms,2.0,2.0", summary)
+            self.assertIn("stage_list_mean_ms,8.0,8.0", summary)
+
     def test_invalid_pairs(self):
         a, b = sample("A", 1, 80), sample("B", 1, 99)
         self.assertEqual(list(aggregate([a], 1)), [])
@@ -71,6 +91,27 @@ class PairTests(unittest.TestCase):
 
 
 class FixtureTests(unittest.TestCase):
+    def test_mixed_stage_times_match_successful_transactions(self):
+        payload = bytes(64)
+        key = b"test-000000000000"
+        responses = [
+            (b'{"files":[{"file_name":"test-0.bin","file_id":1}]}', {}),
+            (key + payload[len(key):], {}),
+            (b'{"ok":true}', {}),
+        ]
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("ab_load.upload", side_effect=[None, OSError("failed")]), \
+                patch("ab_load.request", side_effect=responses):
+            raw = Path(directory) / "batch.json"
+            result = batch(1, "mixed", ["token"], payload, 1, 2, "test", raw)
+            self.assertEqual(result["failed_requests"], 1)
+            stages = json.loads(raw.with_suffix(".stages.json").read_text())
+            self.assertEqual(stages["columns_ms"], ["upload", "list", "download", "delete"])
+            first, failed = stages["samples"]
+            self.assertIsNone(failed)
+            self.assertEqual(len(first), 4)
+            self.assertAlmostEqual(sum(first), json.loads(raw.read_text())[0][1])
+
     def test_baseline_directory_is_copied(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

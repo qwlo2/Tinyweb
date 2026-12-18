@@ -232,7 +232,7 @@ def run(args, plan, result, meta, tmp):
                 check_share(port, token)
                 check_pipeline(port, token)
                 with (result / f"gate-{label}.log").open("a") as stream:
-                    stream.write("file owner isolation, share download, slow static write, pipelined file list and close passed\n")
+                    stream.write("file owner isolation, logout, share download, slow static write, pipelined file list and close passed\n")
         for spec in plan:
             out = result / spec["id"]
             print(out.name, flush=True)

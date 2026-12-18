@@ -65,7 +65,6 @@ public:
 
    //判断是否为post和可解析文本，并初始化name，pwd
    void Parseauth();
-   void ParseFile() ;
 
     bool Auth_ar_and_sqlquary();
    

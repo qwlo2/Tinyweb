@@ -407,23 +407,21 @@ void HttpConn::makeResponse(responseResult  sta){
     keepAlive_=request_.IsKeepAlive();
     Response_status_parse(sta,path,code);
     
-     //只有403在MakeResponse中用读权限判断给出
-     response_.Init(srcDir,path,keepAlive_,code);
-     //登录/注册
-    if (sta==responseResult::Auth||sta==responseResult::ShareLogin) {
-         auto tokens=std::move( Session::Intense()->gettoken(request_.GetPost("username"))); 
-        //  if (!tokens) {
-        //此时应该将code转换为503  Service Unavailable重新登录
-        //path也要更换
-        //has——cookies=false
-        //  }
-        response_.set_filed("cookie",tokens.value());
-    }else if (sta==responseResult::Download) {
+    if (sta == responseResult::Auth || sta == responseResult::ShareLogin) {
+        auto token = Session::Intense()->gettoken(request_.GetPost("username"));
+        if (token) {
+            response_.set_filed("cookie", *token);
+        } else {
+            sta = responseResult::ServerError;
+            code = 500;
+        }
+    }
+    response_.Init(srcDir, path, keepAlive_, code);
+    if (sta==responseResult::Download) {
       response_.set_filed("filename", d_file.get_filename());
        response_.set_filed("Accept-Ranges", "bytes");
 
        if (d_file.get_range_valid()) {
-           response_.set_filed("range_valid", "true");
             response_.set_filed("Content-Range",
                           "bytes " + std::to_string(d_file.get_range_start()) +
                               "-" + std::to_string(d_file.get_range_end()) +
@@ -520,7 +518,7 @@ ssize_t HttpConn::write(int* saveErrno){
               iov_[0].iov_len=0;
         }
         else {
-           size_t retrieve_len = std::min(static_cast<size_t>(len), writeBuff_.ReadableBytes());//防止意外
+           const auto retrieve_len = static_cast<size_t>(len);
            iov_[0].iov_base=(uint8_t*)iov_[0].iov_base+retrieve_len;
            iov_[0].iov_len=iov_[0].iov_len-retrieve_len;
            writeBuff_.Retrieve(retrieve_len);
@@ -537,10 +535,6 @@ ssize_t HttpConn::write(int* saveErrno){
 void HttpConn:: Parseauth(){
        request_.paraAuth(authuser);
 }
-void HttpConn::ParseFile() {
-    request_.para_up_File(file);
-}
-
 bool HttpConn::Auth_ar_and_sqlquary(){
      return authuser.Auth_ar_and_SqlQuary();
 }
@@ -550,7 +544,6 @@ bool HttpConn::Auth_ar_and_sqlquary(){
 }
 bool HttpConn:: versityToken(size_t& user_id){
     //传进去user_id，通过这个获取
-    // auto tmp=std::move(request_.Getheader("cookie"));
     // auto pos=tmp.find_first_of("=");
    auto session = request_.get_cookie("session");
     if (!session){
@@ -666,34 +659,31 @@ bool HttpConn::handle_ShareCreate(){
          sta=actual_ProcessResult::Unauthorized;
         return false;
     }
-   auto res=std::move( File_shared::Instance()->share_file(request_.GetPost("code"),
-                      user_id, request_.GetPost("filename"),request_.GetPost("expire_time")));
-        if (!res) {
-             sta=actual_ProcessResult::ServerError;
-           return false;
-        }
-        response_.set_filed("share_token", res.value().first);
-        response_.set_filed(
-        "code",
-        res->second == "NULL" ? "" : res->second
-    );
-        return true;
+    auto share = File_shared::Instance()->share_file(request_.GetPost("code") == "true",
+        user_id, request_.GetPost("filename"), request_.GetPost("expire_time"));
+    if (!share) {
+        sta = actual_ProcessResult::ServerError;
+        return false;
+    }
+    response_.set_filed("share_token", share->first);
+    response_.set_filed("code", share->second);
+    return true;
 }
-bool HttpConn::handle_ShareAccess(){
-     auto res=std::move( File_shared::Instance()->vsersity_ShareAccess(request_.route_token()));
-     if (res!="") {
-         response_.set_filed("has_code", res);
-         return true;
-     }
-      sta=actual_ProcessResult::Unauthorized;
-     return false;
+bool HttpConn::handle_ShareAccess() {
+    auto has_code = File_shared::Instance()->access_share(request_.route_token());
+    if (!has_code) {
+        sta = actual_ProcessResult::Unauthorized;
+        return false;
+    }
+    response_.set_filed("has_code", *has_code ? "true" : "false");
+    return true;
 }
-bool HttpConn::handle_ShareVerify(){
-      if (! File_shared::Instance()->versity_share_token(request_.route_token(),request_.GetPost("code"))) {
-         sta=actual_ProcessResult::Unauthorized;
-         return false;
-      }
-      return true;
+bool HttpConn::handle_ShareVerify() {
+    if (!File_shared::Instance()->access_share(request_.route_token(), request_.GetPost("code")).has_value()) {
+        sta = actual_ProcessResult::Unauthorized;
+        return false;
+    }
+    return true;
 }
 bool HttpConn::handle_ShareLogin(){
     request_.paraAuth(authuser);

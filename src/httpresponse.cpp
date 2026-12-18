@@ -68,16 +68,7 @@ void HttpResponse::Init(const std::string& srcDir,std::string& path,
     isKeepAlive_ = isKeepAlive;
     code_ = code;
     srcDir_ = srcDir;
-   if (code>=400) {
-       path_ = CODE_PATH.find(code_)->second;
-   }else {
-      path_=path;
-   }
-    // has_cookies=false;
-    // is_download=false;
-   // fileds={};
-   //在init前可能就设置某些字段，因此在MakeResponse后重置
-     file_={};
+    path_ = path;
 }
 void HttpResponse::set_filed(const std::string& name,const std::string& filed){
      fileds.emplace(name,filed);
@@ -86,16 +77,8 @@ void HttpResponse::set_filed(const char*& name,const char*&filed){
     fileds.emplace(name,filed);
 }
  std::string HttpResponse::get_filed(const std::string& name){
-    if (fileds.contains(name)) {
-     return fileds[name];
-    }
-    return "";
- }
-std::string HttpResponse::get_filed(const char*& name){
-    if (fileds.contains(name)) {
-     return fileds[name];
-    }
-    return "";
+    const auto it = fileds.find(name);
+    return it == fileds.end() ? std::string{} : it->second;
 }
 void HttpResponse::UnmapFile() {
     file_.reset();
@@ -114,8 +97,6 @@ size_t HttpResponse::getFileLen() const {
 
 void HttpResponse::MakeResponse(Buffer& buff,responseResult sta) {
     if (sta == responseResult::Download || sta == responseResult::Json) {
-        file_.reset();
-
         AddStateLine_(buff, sta);
         AddHeader_(buff, sta);
         AddContent_(buff, sta);
@@ -162,14 +143,7 @@ void HttpResponse::ErrorHtml_() {
 }
 
 void HttpResponse::AddStateLine_(Buffer &buff,responseResult& sta){
-    std::string statu_;
-    if(CODE_STATUS.count(code_)){
-           statu_=CODE_STATUS.find(code_)->second;
-    }
-    else {
-        code_=400;
-        statu_=CODE_STATUS.find(code_)->second;
-    }
+    const auto& statu_ = CODE_STATUS.at(code_);
     buff.Append("HTTP/1.1 " +std::to_string(code_)+" "+statu_+"\r\n");
 }
 void HttpResponse::AddHeader_(Buffer &buff,responseResult& sta){
@@ -188,8 +162,7 @@ void HttpResponse::AddHeader_(Buffer &buff,responseResult& sta){
     //SameSite 主要限制：从其他网站发起的请求，浏览器要不要携带你的 Cookie。
        buff.Append("Set-Cookie:session="+fileds["cookie"]+"; Path=/; HttpOnly;  SameSite=Lax\r\n");
     }
-    if (fileds.contains("clear_session") &&
-        fileds["clear_session"] == "true") {
+    if (auto it = fileds.find("clear_session"); it != fileds.end() && it->second == "true") {
        buff.Append("Set-Cookie: session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax\r\n");
     }
     if (sta == responseResult::Download) {
@@ -215,7 +188,7 @@ void HttpResponse::AddContent_(Buffer &buff,responseResult& sta){//获取file.si
     //下载时是先把响应报文发完，在发文件，html的位置暂定
     if (sta==responseResult::Download) {
         buff.Append( "Accept-Ranges:"+fileds[ "Accept-Ranges"]+"\r\n");
-        if (fileds["range_valid"]=="true") {
+        if (code_ == 206) {
                buff.Append( "Content-Range:"+fileds[ "Content-Range"]+"\r\n");
         }
         buff.Append( "Content-Length: "+fileds[ "Content-Length: "]+"\r\n");
@@ -241,13 +214,8 @@ void HttpResponse::AddContent_(Buffer &buff,responseResult& sta){//获取file.si
      buff.Append("Content-Length:"+std::to_string(file_->Size())+"\r\n\r\n");
 }
 void HttpResponse::ErrorContent(Buffer& buff, std::string message){
-    std::string body,statu_;
-    if(CODE_STATUS.count(code_)){
-        statu_=CODE_STATUS.find(code_)->second;
-    }
-    else {
-       statu_="Bad Request";
-    }
+    std::string body;
+    const auto& statu_ = CODE_STATUS.at(code_);
     body+="<html><title>Error</title>";
     body+="<body style=\"background-color:#ffffff;\">";
     body+=std::to_string(code_)+":"+statu_+"\n";
@@ -262,8 +230,6 @@ std::string HttpResponse::GetFileType_(){
         return  "text/plain";//纯文本
     }
     std::string sub=path_.substr(indx);
-    if(SUFFIX_TYPE.count(sub)){
-        return  SUFFIX_TYPE.find(sub)->second;
-    }
-    return "text/plain";
+    const auto it = SUFFIX_TYPE.find(sub);
+    return it == SUFFIX_TYPE.end() ? "text/plain" : it->second;
 }

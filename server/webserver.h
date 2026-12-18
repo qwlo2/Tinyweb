@@ -53,12 +53,10 @@ private:
     static const int MIN_FD = 60000;
     bool stop_connec=false;
 
-    static int SetFdNonblock(int fd);
 
     int port_;
     bool openLinger_;
     int timeoutMS_;  /* 毫秒MS */
-    bool isClose_;
     int listenFd_;
     int caplicity;
 

@@ -50,7 +50,7 @@ mixed 的速率单位是事务/秒，其他为成功请求/秒。wrk 的 MiB/s �
 
 比较代码效率时，两侧使用相同的池配置。默认工作区采用 4 个 I/O 线程、4 个文件线程、4 个数据库任务线程、4 个 MySQL 连接和 2 个 Redis 连接。检查所选基准的 src/main.cpp 和 Pool/threadpool.h，旧版可能将文件线程数绑定到 I/O 线程数、数据库任务线程数绑定到连接数。基准 73a8311 的资源数量与当前默认值相同。
 
-每版启动后会用两个账号分别上传同名但内容不同的文件，交替下载并核对各自的列表。每轮预热后、计时开始前与结束后，脚本读取隔离实例的 MySQL 全局状态。runs.jsonl 中的 `mysql_statements` 是计时前后 `Com_stmt_prepare`、`Com_stmt_execute`、`Com_stmt_close` 的差值。它们只统计 MySQL 预处理语句，普通文本查询不计入。预热时建立、连接关闭时释放的语句可能不会出现在 prepare 和 close 的计数里。
+每版启动后会用两个账号分别上传同名但内容不同的文件，交替下载并核对各自的列表。注销第二个账号后，旧会话请求列表应返回 401，第一个账号仍可访问。每轮预热后、计时开始前与结束后，脚本读取隔离实例的 MySQL 全局状态。runs.jsonl 中的 `mysql_statements` 是计时前后 `Com_stmt_prepare`、`Com_stmt_execute`、`Com_stmt_close` 的差值。它们只统计 MySQL 预处理语句，普通文本查询不计入。预热时建立、连接关闭时释放的语句可能不会出现在 prepare 和 close 的计数里。
 
 如果起点包含未提交的源码，先在修改之前保存一份构建输入。以下命令在同一个 Bash 会话执行。快照含本地源码，按私有文件保存。
 
@@ -101,5 +101,6 @@ python3 benchmark/run_ab.py --mode record --cases download --workers 8 --seconds
 
 - `manifest.json` 记录测试参数、输入版本、运行平台与状态。构建和门禁证据为 `build-{A,B}.log` 和 `gate-{A,B}.log`。
 - `runs.jsonl` 每轮一行。各轮目录保留 wrk 输出或批次原始样本。批次每行样本按序号、毫秒、错误字符串排列。失败请求不计入成功延迟。请求错误或数据不一致会中止后续轮次。
+- `mixed` 的 `batch.stages.json` 按事务序号保存上传、列表查找、下载比对、删除四段毫秒数，失败项为 `null`。每笔四段之和等于该笔总延迟。报告中的 `stage_*_mean_ms` 先取每轮平均值，再取各轮中位数。四段均包含客户端处理、网络和排队时间，不能单独据此推算线程等待。预热数据另存为 `warmup.stages.json`，不参与汇总。重建旧报告时缺少分段文件的组只汇总原有指标。
 - `summary.csv` 按场景、字节数、并发和指标汇总 A/B 中位数、最小值、最大值、区间重叠与变化百分比。只比较完整、无错误的配对。基线为零时无百分比。报告重建命令为 `python3 benchmark/run_ab.py --report benchmark/results/<本轮目录>`。
 - 先确认状态为 complete、无错误且 CPU 和磁盘环境可比。关注每次成功操作消耗的 CPU 毫秒、P95/P99、RSS 和吞吐量。区间重叠或不足 3 组配对时不下收益结论。单机回环下客户端、数据库与服务器争用资源，客户端饱和时不要将结果解释为服务器上限。

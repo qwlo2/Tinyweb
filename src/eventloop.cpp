@@ -13,7 +13,6 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdint>
-#include <fcntl.h>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -251,7 +250,7 @@ void eventloop::handleCloudData(int fd, const std::shared_ptr<HttpConn> conn) {
         const auto response = conn->handle_route()
             ? responseResult::Json : conn->status_route(conn->sta);
         conn->makeResponse(response);
-        Onwrite(fd, conn);
+        writeResponse(fd, conn);
     });
 }
 
@@ -339,7 +338,7 @@ void eventloop::Onwrite(int fd, const std::shared_ptr<HttpConn> conn) {
     });
 }
 
-// 当前 I/O 任务仍持有 ONESHOT 连接，先尝试写出，剩余数据等可写事件续传。
+// 当前任务仍持有 ONESHOT 连接，先尝试写出，剩余数据等可写事件续传。
 void eventloop::writeResponse(int fd, const std::shared_ptr<HttpConn>& conn) {
     int error = 0;
     const auto n = conn->write(&error);
@@ -352,9 +351,6 @@ void eventloop::writeResponse(int fd, const std::shared_ptr<HttpConn>& conn) {
     }
 }
 
-int eventloop::SetFdNonblock(int fd) {
-     return  fcntl(fd,F_SETFL,fcntl(fd, F_GETFL)|O_NONBLOCK);
-}
 void eventloop::SendError_(int fd, const char *info) {
     int ret=send(fd,info,sizeof(info),0);
         if(ret<0){
@@ -375,7 +371,6 @@ bool eventloop::initsock(){
    int ret= ep->AddFd(listenfd,event|EPOLLIN);
    if(!ret){
         LOG_ERROR("Epoll add error!", port);
-        close(listenfd);
         return false;
       }
     return true;
@@ -405,13 +400,11 @@ bool eventloop::initsock(){
            std::weak_ptr<HttpConn> weakConn = conn;
            timer->add(fd,timeoutMS,[this,fd,weakConn](){
                 auto conn = weakConn.lock();
-                //安全保险加一，在timer->del_(fd)后，这个已经没事了
-                if (conn && isCurrentConnection(fd, conn)) {
+                if (isCurrentConnection(fd, conn)) {
                     closeconn(fd);
                 }
             });
         }
-        SetFdNonblock(fd);
        if ( !ep->AddFd(fd,EPOLLIN|event)) {
              httpcoon[fd]->Close();
        }

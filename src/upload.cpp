@@ -2,6 +2,7 @@
 #include "log.h"
 #include "buffer.h"
 #include "sqlconnpool.h"
+#include "sha256.h"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -11,12 +12,9 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <filesystem>
-#include <iomanip>
-#include <ios>
 #include <memory>
 #include <openssl/evp.h>
 #include <openssl/types.h>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
@@ -103,7 +101,6 @@ void UploadFile::init(){
 }
 void UploadFile::file_part_init(){
    sta = {MultipartState::PartHeaders};
-  file_id = 0;
   part_init=false;
   has_part=false;
   ready_rece_data = false;
@@ -161,7 +158,7 @@ void UploadFile::set_boundary(const std::string& boundary) {
         file_filed.emplace_back(line.substr(0,pos));
           file_filed.emplace_back(Trim_(line.substr(pos+1)));
            ready_rece_data=true;
-    }else if (std::string (ToLower_(line.substr(0,pos)))=="content-disposition") {
+    }else if (tmp=="content-disposition") {
        //此时是Content-Disposition
        pos=line.find_first_of("=");
        if (pos==std::string::npos) {
@@ -245,8 +242,7 @@ Upload UploadFile::handle_upload_file(Buffer& readBuff_){
                 }
                continue;
             }
-          auto ret=std::move(ParseFileBody(line));
-             if(!ret){
+          if (!ParseFileBody(line)) {
                 return Upload::UploadError;
             }
             continue;
@@ -271,11 +267,9 @@ Upload UploadFile::handle_upload_file(Buffer& readBuff_){
         if (sta==MultipartState::Finished) {
               //rename,sync
           std::string hash_hex;
-           if ( !finishHash(hash_hex)) {
-            //    EVP_MD_CTX_free(hash_ctx_);
-            //   close(file_fd);
+          if (!finishHash(hash_hex)) {
               return Upload::UploadError;
-           }
+          }
           {
               std::lock_guard lock(ObjectMutex(hash_hex));
               const auto object = FileRouter::Instance().PrepareObject(hash_hex);
@@ -317,42 +311,17 @@ Upload UploadFile::handle_upload_file(Buffer& readBuff_){
     return true;
  }
  //增连hash
- bool  UploadFile::chunkhash(const char* data,size_t len){
-        if (EVP_DigestUpdate(hash_ctx_, data, len)!=1) {
-        //   EVP_MD_CTX_free(hash_ctx_);
-        //      close(file_fd);
-             return false;
-        }
-        return true;
- }
- bool  UploadFile::finishHash(std::string& hash_hex){
-     if (!hash_ctx_) {
-         return false;
-     }
-      unsigned char digest[EVP_MAX_MD_SIZE];
-      unsigned int digest_len=0;
-      if (EVP_DigestFinal_ex(
-            hash_ctx_,
-            digest,
-            &digest_len
-        ) != 1) {
+bool UploadFile::chunkhash(const char* data, size_t len) {
+    return EVP_DigestUpdate(hash_ctx_, data, len) == 1;
+}
+bool UploadFile::finishHash(std::string& hash_hex) {
+    std::array<unsigned char, SHA256_DIGEST_LENGTH> digest;
+    if (EVP_DigestFinal_ex(hash_ctx_, digest.data(), nullptr) != 1) {
         return false;
     }
-
-    hash_hex = ToHex(digest, digest_len);
+    hash_hex = sha256_digest_hex(digest);
     return true;
- }
- std::string UploadFile::ToHex( const unsigned char* digest,unsigned int length) {
-     std::ostringstream ost;
-     //设定规则将输入到ost的都转化为16进制并补0
-     ost<<std::hex<<std::setfill('0');
-     for (int i=0;i<length;++i) {
-          //输出流对字符类型通常会按照“字符”处理，而不是按照数字处理
-         // 原因是 std::hex 只影响整数数值格式化重载,字符不会进行转换
-        ost<<std::setw(2)<<static_cast<unsigned int>(digest[i]);
-     }
-     return  ost.str();
- }
+}
  bool UploadFile::rename_file(const FileRouter::ObjectLocation& object){
     const auto& path = object.path;
     if (object.created_shards &&

@@ -26,7 +26,6 @@ public:
     void Init(const char* host, int port,
               const char* user,const char* pwd, 
               const char* dbName, int connSize);//datebase
-    void ClosePool();
 
 private:
     SqlConnPool();

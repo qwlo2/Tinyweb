@@ -29,5 +29,4 @@ public:
   //专用于初始化listenfd
  int InitSocket_();
 
-    int SetFdNonblock(int fd) ;
 };

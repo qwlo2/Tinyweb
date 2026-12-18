@@ -30,7 +30,6 @@ class eventloop{
       std::unique_ptr<HeapTimer>   timer;
      std::atomic< bool > stopping{false};
 
-      int SetFdNonblock(int fd);
       void SendError_(int fd, const char*info);
       void ExtentTime_(HttpConn* client);
       void dispatchRequest(int fd, const std::shared_ptr<HttpConn>& conn);

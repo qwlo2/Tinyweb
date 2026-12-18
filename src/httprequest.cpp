@@ -1,7 +1,7 @@
 #include "httprequest.h"
 #include <algorithm>
 #include <cctype>
-#include <limits>
+#include <charconv>
 #include <argon2.h>
 //#include <iostream>
 #include <cstring>
@@ -35,8 +35,6 @@ void HttpRequest::Init(){
     headerBytes_=0;
     headerCount_=0;
     hasContentLength_=false;
-    ready_rece_data=false;
-    file_filed.clear();
     
     route_={};
     route_token_={};
@@ -97,15 +95,8 @@ ParseResult HttpRequest::parse(Buffer& buff){
              //如果有body，即使超过MAX_HEADER_COUNT，也不管
              //在line空时，已经解析完所有
             if(line.empty()){
-                //请求头自带的contentLength_
-                if(contentLength_>MAX_BODY_SIZE){
-                    return ParseResult::PayloadTooLarge;
-                }
-                if(contentLength_>0&&route_==RouteType::Upload){
-                    state_=PARSE_STATE::FILR_BODY;
-                    continue;
-                }else if (contentLength_>0) {
-                    state_=PARSE_STATE::BODY;
+                if (contentLength_ > 0) {
+                    state_ = route_ == RouteType::Upload ? PARSE_STATE::FILR_BODY : PARSE_STATE::BODY;
                     continue;
                 }
                 //在 Header 遇到空行、又没有 body 时,parseResult()被跳过
@@ -123,35 +114,11 @@ ParseResult HttpRequest::parse(Buffer& buff){
             }
             continue;
         }
-        //和body一样都是把信息解析完，然后上传的操作单独有函数，parepost中也把文件的原信息给file——upload类
-        if (state_==PARSE_STATE::FILR_BODY) {
-        //        const char* lineend=std::search(buff.Peek(),buff.BeginWriteConst(),CRLF,CRLF+2);
-        //        if (lineend==buff.BeginWrite()) {
-        //           return  ParseResult::Incomplete;
-        //        }
-        //       //最后一个/r/n和peek重合，因此为empty
-        //     std::string line(buff.Peek(),lineend-buff.Peek());
-        //     //把剩下2个去除
-        //     buff.RetrieveUntil(lineend+2);
-        //     if (line.empty()||line=="--"+header_["boundary"]) {
-        //         if (ready_rece_data) {
-        //             state_=PARSE_STATE::FINISH;
-        //             return  ParseResult::Complete;
-        //         }
-        //        continue;
-        //     }
-        //   auto ret=std::move(ParseFileBody(line));
-        //   if(ret!=ParseResult::Complete){
-        //         return ret;
-        //     }
-        //     continue;
-         state_=PARSE_STATE::FINISH;
+        if (state_ == PARSE_STATE::FILR_BODY) {
+            // 上传正文由 UploadFile 流式消费。
+            state_ = PARSE_STATE::FINISH;
         }
         if(state_==PARSE_STATE::BODY){
-            // if(contentLength_>MAX_BODY_SIZE){
-            //     return ParseResult::PayloadTooLarge;
-            // }
-            //普通的
             if(buff.ReadableBytes()<contentLength_){
                 return ParseResult::Incomplete;
             }
@@ -179,92 +146,41 @@ HttpMethod HttpRequest::getmethod() const{
 std::string HttpRequest::getversion() const{
     return version_;
 }
-//  HttpRequest::ParseResult HttpRequest::parseResult() {
-//       if ( method_ == "POST" &&
-//            (path_ == "/login.html" || path_ == "/register.html")) {
-//           return ParseResult::NeedAuth;
-//       }
-//       if (method_== "POST" &&path_ == "/file") {
-//               return ParseResult::Upload;
-//       }
-//       if (method_=="GET"&&path_.starts_with("/file")) {
-//            file_filed.emplace_back(path_.substr(6));
-//            if (header_.contains("range")) {
-//                  file_filed.emplace_back(header_["range"]);
-//            }
-//             return  ParseResult::Download;
-//       }
-//       return  ParseResult::Complete;
-// }
-std::string HttpRequest::GetPost(const char* key) const{
-   // assert(key != nullptr);
-    if(post_.contains(key) ) {
-        return post_.find(key)->second;
-    }
-    return "";
+std::string HttpRequest::GetPost(const std::string& key) const {
+    const auto it = post_.find(key);
+    return it == post_.end() ? std::string{} : it->second;
 }
-std::string HttpRequest::GetPost(const std::string& key) const{
-        if(post_.contains(key) ) {
-        return post_.find(key)->second;
-    }
-    return "";
+std::string HttpRequest::Getheader(const std::string& key) const {
+    const auto it = header_.find(key);
+    return it == header_.end() ? std::string{} : it->second;
 }
-    std::string HttpRequest::Getheader(const char* key) const{
-   // assert(key != nullptr);
-    if(header_.contains(key) ) {
-        return header_.find(key)->second;
+std::optional<std::string> HttpRequest::get_cookie(std::string_view name) const {
+    const auto it = header_.find("cookie");
+    if (it == header_.end()) {
+        return std::nullopt;
     }
-    return "";
-}
-std::string HttpRequest::Getheader(const std::string& key) const{
-        if(header_.contains(key) ) {
-        return header_.find(key)->second;
-    }
-    return "";
-}
- std::optional<std::string > HttpRequest::get_cookie(const std::string& name){
-    auto pos=header_["cookie"].find(name);
-    if (pos==std::string::npos) {
-       return  std::nullopt;
-    }
-    auto tmp=std::move(header_["cookie"].substr(pos));
-    auto pos1=tmp.find_first_of("=");
-     auto pos2=tmp.find_first_of(";");
-     if (pos1==std::string::npos) {
-       return  std::nullopt;
-    }
-    //此时到最后一个，对于这个
-    if (pos2==std::string::npos) {
-       pos2 = tmp.size();
-       if (pos2==pos1+1) {
-          return std::nullopt;
-       }
-    } 
-     return  tmp.substr(pos1+1,pos2-pos1-1);
-    
-}
- std::optional<std::string > HttpRequest::get_cookie(const char*& name){
-       auto pos=header_["cookie"].find(name);
-    if (pos==std::string::npos) {
-       return  std::nullopt;
-    }
-    auto tmp=std::move(header_["cookie"].substr(pos));
-    auto pos1=tmp.find_first_of("=");
-     auto pos2=tmp.find_first_of(";");
-       if (pos1==std::string::npos||pos2==std::string::npos) {
-       return  std::nullopt;
-    }
-     return  tmp.substr(pos1+1,pos2-pos1-1);
- }
-bool HttpRequest::IsKeepAlive() const{
-     std::string connection;
-
-    for (const auto& item : header_) {
-        if (ToLower_(item.first) == "connection") {
-            connection = ToLower_(Trim_(item.second));
+    std::string_view cookies = it->second;
+    while (!cookies.empty()) {
+        const auto separator = cookies.find(';');
+        auto item = cookies.substr(0, separator);
+        while (!item.empty() && (item.front() == ' ' || item.front() == '\t')) {
+            item.remove_prefix(1);
+        }
+        const auto equal = item.find('=');
+        if (equal != item.npos && item.substr(0, equal) == name && equal + 1 < item.size()) {
+            return std::string(item.substr(equal + 1));
+        }
+        if (separator == cookies.npos) {
             break;
         }
+        cookies.remove_prefix(separator + 1);
     }
+    return std::nullopt;
+}
+
+bool HttpRequest::IsKeepAlive() const {
+    const auto it = header_.find("connection");
+    const auto connection = it == header_.end() ? std::string{} : ToLower_(it->second);
 
     if (version_ == "1.1") {
         return connection != "close";
@@ -283,7 +199,7 @@ ParseResult HttpRequest::ParseRequestLine_(const std::string& line){
       return ParseResult::BadRequest;
     }
     auto second = line.find(" ", first + 1);
-    if (second == std::string::npos || first == 0) {
+    if (second == std::string::npos) {
       return ParseResult::BadRequest;
     }
     if (line.find(' ', second + 1) != std::string::npos) {
@@ -405,25 +321,9 @@ std::string HttpRequest::ToLower_(std::string str){
     return str;
 }
 
-bool HttpRequest::ParseContentLength_(const std::string& value, size_t& len){
-    if(value.empty()){
-        return false;
-    }
-    size_t result=0;
-    for(char ch:value){
-        if(!std::isdigit(static_cast<unsigned char>(ch))){
-            return false;
-        }
-        size_t digit=static_cast<size_t>(ch-'0');
-        //std::numeric_limits<size_t>::max()，某一数据类型的最大值
-        //result*10+digit<std::numeric_limits<size_t>::max()就是整个
-        if(result>(std::numeric_limits<size_t>::max()-digit)/10){
-            return false;
-        }
-        result=result*10+digit;
-    }
-    len=result;
-    return true;
+bool HttpRequest::ParseContentLength_(const std::string& value, size_t& len) {
+    const auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), len);
+    return ec == std::errc{} && ptr == value.data() + value.size();
 }
 
 void HttpRequest::ParsePath_(){    
@@ -442,24 +342,6 @@ void HttpRequest::ParsePath_(){
         }
     }
 }
-// void HttpRequest::ParsePost_(){
-//       if(method_=="POST"&&(path_=="register.html"||path_=="login.html")){
-//           //ParseFromUrlencoded_();
-//               int tag=DEFAULT_HTML_TAG.find(path_)->second;
-//               LOG_DEBUG("Tag:%d",tag);
-//                bool islogin_=tag == 1;
-//                 authuser.setIslogin(islogin_);
-//                 authuser.setUsername(post_["username"]);
-//                 authuser.setPasaword(post_["password"]);
-//                 path_="/error.html";
-//       }else  {
-//            int tag=DEFAULT_HTML_TAG.find(path_)->second;
-//               LOG_DEBUG("Tag:%d",tag);
-//                 file.parase_filed(file_filed);
-//                 path_="/error.html";
-//       }
-    
-// }
  void HttpRequest::paraAuth(Auth& authuser){
  if(route_==RouteType::NeedAuth){
           //ParseFromUrlencoded_();
@@ -480,41 +362,23 @@ void HttpRequest::ParsePath_(){
                 path_="/error.html";
     }
  }
-void HttpRequest::para_up_File(UploadFile& filer){
-  if(route_==RouteType::Upload){
-  //  int tag=DEFAULT_HTML_TAG.find(path_)->second;
-             // LOG_DEBUG("upload file:%s",file_filed.);
-               // filer.parase_filed(file_filed);
-                filer.set_boundary(header_["boundary"]);
-                // LOG_DEBUG("upload file:%s",filer.get_filename().c_str());
-                path_="/error.html";
-  }
+void HttpRequest::para_up_File(UploadFile& filer) {
+    filer.set_boundary(header_["boundary"]);
 }
-void HttpRequest::para_down_File(Download& filer){
-       if(route_==RouteType::Download){
-  //  int tag=DEFAULT_HTML_TAG.find(path_)->second;
-             // LOG_DEBUG("upload file:%s",file_filed.);
-            //  file_filed.emplace_back(path_.substr(6));
-            std::string filename = path_.substr(6);
-        //url的语法对一些会进行转换，会对业务数据进行转换，path不会
-        for (size_t i = 0; i + 2 < filename.size(); ++i) {
-            if (filename[i] == '%') {
-                filename[i] = static_cast<char>(
-                    ConverHex(filename[i + 1]) * 16 +
-                    ConverHex(filename[i + 2])
-                );
-                filename.erase(i + 1, 2);
-            }
-        }
 
-        file_filed.emplace_back(std::move(filename));
-           if (header_.contains("range")) {
-                 file_filed.emplace_back(header_["range"]);
-           }
-                filer.parase_filed(file_filed);
-                 LOG_DEBUG("upload file:%s",filer.get_filename().c_str());
-                path_="/error.html";
-  }
+void HttpRequest::para_down_File(Download& filer) {
+    std::string filename = path_.substr(6);
+    for (size_t i = 0; i + 2 < filename.size(); ++i) {
+        if (filename[i] == '%') {
+            filename[i] = static_cast<char>(ConverHex(filename[i+1]) * 16 + ConverHex(filename[i+2]));
+            filename.erase(i + 1, 2);
+        }
+    }
+    std::optional<std::string> range;
+    if (auto it = header_.find("range"); it != header_.end()) {
+        range = std::move(it->second);
+    }
+    filer.set_request(std::move(filename), std::move(range));
 }
 
 void HttpRequest::ParseBody_(const std::string& line){
@@ -526,54 +390,6 @@ void HttpRequest::ParseBody_(const std::string& line){
    // ParsePost_();
     state_=PARSE_STATE::FINISH;
     LOG_DEBUG("Body:%s,len:%d",body_.c_str(),body_.size());
-}
-ParseResult HttpRequest::ParseFileBody(const std::string& line){
-//Content-Disposition: form-data; name="url"
-//http://127.0.0.1:1316/file(resume)
-// ------TinyWebBoundary
-// Content-Disposition: form-data; name="file"; filename="hello.txt"
-// Content-Type: text/plain
-//只有三种情况，boundary被我跳过了
-//一是part——data，也就是resume;二是Content-Disposition: form-data; name="file"; filename="hello.txt"这种类型;
-//三是Content-Type: text/plain
-    auto pos=line.find(":");
-    //  if (pos==std::string::npos) {
-         //此时是part——data
-    //     file_filed.emplace_back(line);
-    // }else
-    if ( std::string tmp(ToLower_(line.substr(0,pos)));tmp=="content-type") {
-        //此时是Content-Type
-        file_filed.emplace_back(line.substr(0,pos));
-          file_filed.emplace_back(Trim_(line.substr(pos+1)));
-           ready_rece_data=true;
-    }else if (std::string (ToLower_(line.substr(0,pos)))=="content-disposition") {
-       //此时是Content-Disposition
-       pos=line.find_first_of("=");
-       if (pos==std::string::npos) {
-            return ParseResult::BadRequest;
-       }
-       //区分普通的Content-Disposition和最后带文件名的部分
-       auto pos_=line.find_last_of(";");
-       if (pos_==std::string::npos) {
-        //普通的(只有一个k=v)
-           auto tmp=std::move(Trim_(line.substr(pos+1)));
-           //要去掉双引号
-           file_filed.emplace_back(tmp.substr(1,tmp.size()-3));
-       }else {
-           //带文件名的
-           auto tmp=std::move(Trim_(line.substr(pos+1,pos_-pos)));
-           file_filed.emplace_back(tmp.substr(1,tmp.size()-3));
-           
-           pos=line.find_last_of("=");
-           tmp=std::move(Trim_(line.substr(pos+1)));
-           file_filed.emplace_back(tmp.substr(1,tmp.size()-2));
-       }
-    }else {
-          //此时是part——data
-          //非文件字段，可能有：。也可能没有，因此只要不是Content-Disposition和content-type全部加入filde
-        file_filed.emplace_back(line);
-    }
-     return  ParseResult::Complete;
 }
 void HttpRequest::ParseFromUrlencoded_(){
    if(body_.empty()){
@@ -737,10 +553,6 @@ const std::string& HttpRequest::route_token() const {
     //  /share/<token>/verify
     //   /share/<token>/download
     //   /share/<token>/login
-    if (!path_.starts_with(SHARE_PREFIX)) {
-        return;
-    }
-
     std::string_view rest =
         std::string_view(path_).substr(SHARE_PREFIX.size());
 

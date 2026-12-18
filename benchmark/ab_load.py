@@ -122,6 +122,9 @@ def check_file_bindings(port, cookie):
             for item in files:
                 form = urlencode({"file_id": item["file_id"]}).encode()
                 request(conn, "/file/delete", owner, [form])
+        request(conn, "/logout", other, body=[])
+        request(conn, "/file", other, status=401)
+        request(conn, "/file", cookie)
     finally:
         conn.close()
 
@@ -202,6 +205,7 @@ def reads(port, path, work, workers, seconds, rate, raw):
 def batch(port, case, cookies, payload, workers, count, phase, raw):
     ready = Barrier(workers + 1, timeout=15)
     expected = hashlib.sha256(payload).digest() if case == "slow" else None
+    stages = [None] * count if case == "mixed" else None
 
     def worker(index):
         cookie = cookies[index % len(cookies)]
@@ -220,11 +224,14 @@ def batch(port, case, cookies, payload, workers, count, phase, raw):
                     else:
                         upload(conn, cookie, name, payload, key, slow=case == "slow_upload")
                     if case == "mixed":
+                        uploaded = time.perf_counter()
                         files = json.loads(request(conn, "/file", cookie)[0])["files"]
                         item = next(x for x in files if x["file_name"] == name)
+                        listed = time.perf_counter()
                         downloaded = request(conn, "/file/" + name, cookie)[0]
                         if downloaded != key + payload[len(key):]:
                             raise ValueError("混合事务内容不匹配")
+                        verified = time.perf_counter()
                         form = urlencode({"file_id": item["file_id"]}).encode()
                         result = request(conn, "/file/delete", cookie, [form])[0]
                         if not json.loads(result)["ok"]:
@@ -233,7 +240,11 @@ def batch(port, case, cookies, payload, workers, count, phase, raw):
                 except (OSError, HTTPException, ValueError, StopIteration, KeyError) as exc:
                     error = f"{type(exc).__name__}: {exc}"
                     conn.close()
-                samples.append((seq, (time.perf_counter() - started) * 1000, error))
+                finished = time.perf_counter()
+                samples.append((seq, (finished - started) * 1000, error))
+                if stages is not None and not error:
+                    stages[seq] = ((uploaded - started) * 1000, (listed - uploaded) * 1000,
+                                   (verified - listed) * 1000, (finished - verified) * 1000)
         finally:
             conn.close()
         return samples
@@ -245,6 +256,9 @@ def batch(port, case, cookies, payload, workers, count, phase, raw):
         samples = [sample for task in tasks for sample in task.result()]
         elapsed = time.perf_counter() - begin
     raw.write_text(json.dumps(samples, ensure_ascii=False))
+    if stages is not None:
+        raw.with_suffix(".stages.json").write_text(json.dumps({
+            "columns_ms": ["upload", "list", "download", "delete"], "samples": stages}))
     ok = [duration for _, duration, error in samples if not error]
     success = len(ok)
     return {"duration_seconds": elapsed, "total_requests": count, "successful_requests": success,

@@ -65,12 +65,9 @@ public:
     HttpMethod getmethod() const;
     std::string getversion() const;
     std::string GetPost(const std::string& key) const;
-    std::string GetPost(const char* key) const;
      std::string Getheader(const std::string& key) const;
-    std::string Getheader(const char* key) const;
     
-    std::optional<std::string >  get_cookie(const std::string& name);
-     std::optional<std::string > get_cookie(const char*& name);
+    std::optional<std::string> get_cookie(std::string_view name) const;
     
     void paraAuth(Auth& auther);
     void para_up_File(UploadFile& filer);
@@ -96,7 +93,6 @@ private:
     ParseResult ParseHeader_(const std::string& line);//头
     void ParseBody_(const std::string& line);//体
     //废弃
-    ParseResult ParseFileBody(const std::string& line);//文件
 
     void ParsePath_();
 
@@ -124,13 +120,11 @@ private:
     std::unordered_map<std::string, std::string> header_;
     std::unordered_map<std::string, std::string> post_;
     //废弃
-     std::list<std::string> file_filed;//由于不是kv形式的报文，因此把所有解析的都放在这里，最后组装
 
     size_t contentLength_;
     size_t headerBytes_;
     size_t headerCount_;
     bool hasContentLength_;
-    bool ready_rece_data{false};
 
     static const std::unordered_set<std::string> DEFAULT_HTML;//set只有key，用来判断是否存在
     static const std::unordered_map<std::string, int> DEFAULT_HTML_TAG;//根据html找对应的业务

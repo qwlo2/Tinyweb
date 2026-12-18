@@ -1,6 +1,5 @@
 #include "acceptor.h"
 #include "log.h"
-#include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <arpa/inet.h>
@@ -29,7 +28,6 @@ acceptor::acceptor(int port_):port(port_){
         );
 
         if (connFd >= 0) {
-          //  SetFdNonblock(connFd);
             newconnection(connFd,addr);
             continue;
         }
@@ -46,10 +44,6 @@ acceptor::acceptor(int port_):port(port_){
         break;
     }
   }
-  int acceptor::SetFdNonblock(int fd) {
-     return  fcntl(fd,F_SETFL,fcntl(fd, F_GETFL)|O_NONBLOCK);
-}
-  //
   int acceptor::create_socket(){
        return  socket(AF_INET,SOCK_STREAM,0);
         
@@ -87,10 +81,10 @@ acceptor::acceptor(int port_):port(port_){
      return clientfd;
  }
   int acceptor::InitSocket_(){
-      int listenfd=socket(AF_INET,SOCK_STREAM,0);
+      int listenfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
       if (listenfd<0) {
          LOG_ERROR("Create socket error!", port);
-          return false;
+          return -1;
       }
       linger lin={0};
         // if(openLinger_>0){
@@ -128,9 +122,8 @@ acceptor::acceptor(int port_):port(port_){
      if(ret < 0) {
         LOG_ERROR("Listen port:%d error!", port);
         close(listenfd);
-        return false;
+        return -1;
       }
-      SetFdNonblock(listenfd);
        LOG_INFO("Server port:%d", port);
      return  listenfd;
   }

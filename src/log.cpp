@@ -130,8 +130,8 @@ void Log::write(int level, const char* format, ...) {
         deque_->push_back(LogLine{day, segment, buff_.RetrieveAllToStr()});
     } else {
         WriteLine_(day, segment, buff_.Peek());
+        buff_.RetrieveAll();
     }
-    buff_.RetrieveAll();
 }
 
 void Log::AppendLogLevelTitle_(int level){

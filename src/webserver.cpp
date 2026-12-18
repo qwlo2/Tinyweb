@@ -15,6 +15,7 @@
 #include <functional>
 #include <memory>
 #include <netinet/in.h>
+#include <stdexcept>
 #include <string>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -26,7 +27,7 @@ WebServer::WebServer(
         int port, int trigMode, int timeoutMS, int nums,bool OptLinger,const char* ip_,
         int sqlPort, const char* sqlUser, const  char* sqlPwd, 
         const char* dbName, const char* db_, PoolSizes sizes,
-        bool openLog, int logLevel, int logQueSize):port_(port), openLinger_(OptLinger), timeoutMS_(timeoutMS), isClose_(false),
+        bool openLog, int logLevel, int logQueSize):port_(port), openLinger_(OptLinger), timeoutMS_(timeoutMS),
             timer_(std::make_unique<HeapTimer> ()),
             epoller_(std::make_unique<Epoller>()){
 
@@ -86,15 +87,11 @@ WebServer::WebServer(
 
           eventpool=std::make_unique<eventLoopPool>(nums,timeoutMS,port,connEvent_);
          
-           if(!loop->initsock()) { 
-                isClose_ = true;
-           }
+          if (!loop->initsock()) {
+              throw std::runtime_error("listener initialization failed");
+          }
 
         if(openLog){
-           if(isClose_) { 
-                LOG_ERROR("========== Server init error!=========="); 
-           }
-           else {
             LOG_INFO("========== Server init ==========");
             LOG_INFO("Port:%d, OpenLinger: %s", port_, OptLinger? "true":"false");
             LOG_INFO("Listen Mode: %s, OpenConn Mode: %s",
@@ -105,13 +102,11 @@ WebServer::WebServer(
             LOG_INFO("Connections: SQL=%d Redis=%d, threads: IO=%d DB=%d file=%d",
                      pools.sqlConnections, pools.redisConnections, pools.ioThreads,
                      pools.dbThreads, pools.fileThreads);
-          }
         }
   //linger是残留的意思，当tcp关闭，open这个，会在一段时间后再关闭（发送数据）
   //2个数据结果，l_onoff，l_linger超时时间（秒）
 }
  WebServer::~WebServer(){
-        isClose_=true;
         //close(listenFd_);
         ThreadPool::init_Db()->stop();
         ThreadPool::init_io()->stop();
@@ -121,11 +116,7 @@ WebServer::WebServer(
 
         if (db=="LSM") {
           lsmconnpool::Instance()->ClosePool();
-        }else {
-        SqlConnPool::Instance()->ClosePool();
         }
-        Session::Intense()->ClosePool();
-       
  }
  void WebServer::Start(){
         eventpool->startloopPool();

@@ -7,483 +7,173 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mysql/mysql.h>
 #include <optional>
 #include <string>
-#include <sys/random.h>
+#include <string_view>
 #include <utility>
 #include <vector>
-std::optional<std::string> File_shared::get_share_token(){
 
-    auto random_bytes=std::move(get_code(16));
-     //采用base64URL编码，相比base63最后2位从+=变为-_，防止在http报文中出错
-      static constexpr char TABLE[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-        "abcdefghijklmnopqrstuvwxyz"
-        "0123456789-_";
-     //将每字节8位随机的randow，分成每6位对于应该字节，在根据这6位字节所代表的大小在table中选择字符组成cookies
-     std::string token;
-     token.reserve(22);
-     size_t n=0;
-     while (n+3<16) {
-        //3*8=4*6刚好一次四字节，unsigned int才是4字节
-         unsigned int i=static_cast<unsigned int>(random_bytes[n])<<16|
-                        static_cast<unsigned int>(random_bytes[n+1])<<8|
-                        static_cast<unsigned int>(random_bytes[n+2]);
-                //0x3f保证后6bit为1
-                token.push_back(TABLE[(i>>18)&0x3f]);
-                token.push_back(TABLE[(i>>12)&0x3f]);
-                token.push_back(TABLE[(i>>6)&0x3f]);
-                token.push_back(TABLE[i&0x3f]);
-              
-                n+=3;
-     }
-    if (n+ 1 ==16) {
-        const unsigned int value =
-                      (static_cast<unsigned int>(random_bytes[n]) << 8) ;
-                  token.push_back(TABLE[(value >> 10) & 0x3F]);
-                  // 后2为补0
-                  token.push_back(TABLE[(value >> 4) & 0x3F]);
+using Statement = SqlConnPool::Connection::Statement;
+using Reply = std::unique_ptr<redisReply, decltype(&freeReplyObject)>;
+
+File_shared* File_shared::Instance() {
+    static File_shared share;
+    return &share;
+}
+
+std::optional<std::pair<std::string, std::string>> File_shared::share_file(
+    bool has_code, std::size_t user_id, const std::string& filename, std::string_view time) {
+    bool permanent = time == "null";
+    unsigned int days = 0;
+    if (!permanent) {
+        const auto [end, error] = std::from_chars(time.data(), time.data() + time.size(), days);
+        if (error != std::errc{} || end != time.data() + time.size()) {
+            return std::nullopt;
+        }
     }
-    delete [] random_bytes;
-    return  token;
+    auto token = Session::RandomToken(16);
+    auto code = has_code ? Session::RandomToken(4) : std::string{};
+    if (token.empty() || (has_code && code.empty())) {
+        return std::nullopt;
+    }
+
+    auto mysql = SqlConnPool::Instance()->GetConn();
+    if (!mysql) {
+        return std::nullopt;
+    }
+    Statement stmt(mysql_stmt_init(mysql.get()), mysql_stmt_close);
+    constexpr std::string_view sql =
+        "INSERT INTO share (share_token, file_id, code_hash, expire_time) "
+        "SELECT ?, file_id, ?, DATE_ADD(NOW(), INTERVAL ? DAY) FROM file "
+        "WHERE user_id = ? AND file_name = ?";
+    MYSQL_BIND params[5]{};
+    params[0].buffer_type = MYSQL_TYPE_STRING;
+    params[0].buffer = token.data();
+    params[0].buffer_length = token.size();
+    params[1].buffer_type = has_code ? MYSQL_TYPE_STRING : MYSQL_TYPE_NULL;
+    params[1].buffer = code.data();
+    params[1].buffer_length = code.size();
+    params[2].buffer_type = permanent ? MYSQL_TYPE_NULL : MYSQL_TYPE_LONG;
+    params[2].buffer = &days;
+    params[2].is_unsigned = true;
+    std::uint64_t uid = user_id;
+    params[3].buffer_type = MYSQL_TYPE_LONGLONG;
+    params[3].buffer = &uid;
+    params[3].is_unsigned = true;
+    params[4].buffer_type = MYSQL_TYPE_STRING;
+    params[4].buffer = const_cast<char*>(filename.data());
+    params[4].buffer_length = filename.size();
+    if (!stmt || mysql_stmt_prepare(stmt.get(), sql.data(), sql.size()) != 0 ||
+        mysql_stmt_bind_param(stmt.get(), params) != 0 || mysql_stmt_execute(stmt.get()) != 0 ||
+        mysql_stmt_affected_rows(stmt.get()) != 1) {
+        return std::nullopt;
+    }
+    return std::make_pair(std::move(token), std::move(code));
 }
-char* File_shared::get_code(int bits){
-      char* random_bytes=new char[bits];
-     memset(random_bytes,0,bits);
-     size_t offset=0,n=0;
-     //从linux提取密码学安全的256位随机bit
-     while (offset < bits) {
-           n=getrandom(
-             random_bytes+offset,//从哪里开始
-            bits-offset//大小
-            ,0);
 
-            if (n>0) {
-               offset+=n;
-               continue;
-            }
-            //表示系统中断
-           if (n == -1 && errno == EINTR) {
-              continue;
-           }
-        LOG_ERROR("session random_bytes creates error");
-        return nullptr;
-     }
-
-     return random_bytes;
-}
-  File_shared*   File_shared::Instance(){
-     static File_shared share;
-     return  &share;
-}
-bool File_shared::valid_filename(const std::string& filename){
-    if (filename.empty() || filename.size() > 255)
-        return false;
-
-    if (filename == "." || filename == "..")
-        return false;
-
-    for (unsigned char c : filename)
+std::optional<bool> File_shared::access_share(const std::string& token,
+                                              std::optional<std::string_view> code) {
+    // 路由已检查字符集。访问和验证沿用原有 32 字符上限。
+    if (token.size() > 32) {
+        return std::nullopt;
+    }
+    std::uint64_t share_id = 0;
+    bool public_share = false;
     {
-        if (c == '/' || c == '\\' || c == '\0' || c < 0x20)
-            return false;
+        auto mysql = SqlConnPool::Instance()->GetConn();
+        if (!mysql) {
+            return std::nullopt;
+        }
+        Statement stmt(mysql_stmt_init(mysql.get()), mysql_stmt_close);
+        constexpr std::string_view sql =
+            "SELECT share_id,code_hash FROM share WHERE share_token=? "
+            "AND (expire_time IS NULL OR expire_time > NOW())";
+        MYSQL_BIND param{};
+        param.buffer_type = MYSQL_TYPE_STRING;
+        param.buffer = const_cast<char*>(token.data());
+        param.buffer_length = token.size();
+
+        std::array<char, 6> stored_code;
+        unsigned long length = 0;
+        MYSQL_BIND result[2]{};
+        result[0].buffer_type = MYSQL_TYPE_LONGLONG;
+        result[0].buffer = &share_id;
+        result[0].is_unsigned = true;
+        result[1].buffer_type = MYSQL_TYPE_STRING;
+        result[1].buffer = stored_code.data();
+        result[1].buffer_length = stored_code.size();
+        result[1].length = &length;
+        result[1].is_null = &public_share;
+        if (!stmt || mysql_stmt_prepare(stmt.get(), sql.data(), sql.size()) != 0 ||
+            mysql_stmt_bind_param(stmt.get(), &param) != 0 ||
+            mysql_stmt_execute(stmt.get()) != 0 ||
+            mysql_stmt_bind_result(stmt.get(), result) != 0 || mysql_stmt_fetch(stmt.get()) != 0) {
+            return std::nullopt;
+        }
+        if (!public_share) {
+            if (!code) {
+                return true;
+            }
+            if (*code != std::string_view(stored_code.data(), length)) {
+                return std::nullopt;
+            }
+        }
     }
 
-    return true;
+    const auto key = "share_auth:" + sha256_hex(token);
+    const auto value = std::to_string(share_id);
+    auto redis = Session::Intense()->GetConn();
+    if (!redis) {
+        return std::nullopt;
+    }
+    Reply reply(static_cast<redisReply*>(redisCommand(redis.get(), "SET %b %b EX 1800",
+        key.data(), key.size(), value.data(), value.size())), freeReplyObject);
+    if (!reply || reply->type != REDIS_REPLY_STATUS ||
+        std::string_view(reply->str, reply->len) != "OK") {
+        LOG_ERROR("share_auth creation failed");
+        return std::nullopt;
+    }
+    return !public_share;
 }
-bool File_shared::valid_share_token(const std::string& token){
-    if (token.empty() || token.size() > 32)
-        return false;
 
-    for (unsigned char c : token)
+bool File_shared::versity_doenload(std::size_t& file_id, const std::string& auth_hash) {
+    std::uint64_t share_id = 0;
     {
-        if (!(std::isalnum(c) || c == '-' || c == '_'))
+        auto redis = Session::Intense()->GetConn();
+        if (!redis) {
             return false;
+        }
+        Reply reply(static_cast<redisReply*>(redisCommand(redis.get(), "GET %b",
+            auth_hash.data(), auth_hash.size())), freeReplyObject);
+        if (!reply || reply->type != REDIS_REPLY_STRING) {
+            return false;
+        }
+        const char* end = reply->str + reply->len;
+        const auto [ptr, ec] = std::from_chars(reply->str, end, share_id);
+        if (ec != std::errc{} || ptr != end || share_id == 0) {
+            return false;
+        }
     }
 
+    // Redis 授权存续期间，分享可能已取消或过期。
+    auto mysql = SqlConnPool::Instance()->GetConn();
+    const std::string sql = "SELECT share_token,file_id FROM share WHERE share_id=" +
+        std::to_string(share_id) + " AND (expire_time IS NULL OR expire_time > NOW())";
+    if (!mysql || mysql_query(mysql.get(), sql.c_str()) != 0) {
+        return false;
+    }
+    std::unique_ptr<MYSQL_RES, decltype(&mysql_free_result)> result(
+        mysql_store_result(mysql.get()), mysql_free_result);
+    MYSQL_ROW row = result ? mysql_fetch_row(result.get()) : nullptr;
+    if (!row || "share_auth:" + sha256_hex(row[0]) != auth_hash) {
+        return false;
+    }
+    file_id = std::strtoull(row[1], nullptr, 10);
     return true;
-}
-//会上传hascode=true/false，expire_time=n/null
-std::optional<std::pair<std::string,std::string>>   File_shared::share_file(const std::string& has_code,size_t& user_id,
-    const std::string& filename,const std::string& time){
-           auto token=std::move(get_share_token());
-           if (!token) {
-              return std::nullopt;
-           }
-           std::string code_hah="NULL";
-           if (has_code=="true") {
-                 auto tmp=std::move(get_code(4));
-                 static constexpr char TABLE[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-                                                 "abcdefghijklmnopqrstuvwxyz"
-                                                 "0123456789-_";
-                 std::string str;
-                 str.reserve(22);
-                 size_t n = 0;
-                 while (n + 3 < 4) {
-                   // 3*8=4*6刚好一次四字节，unsigned int才是4字节
-                   unsigned int i = static_cast<unsigned int>(tmp[n]) << 16 |
-                                    static_cast<unsigned int>(tmp[n + 1]) << 8 |
-                                    static_cast<unsigned int>(tmp[n + 2]);
-                   // 0x3f保证后6bit为1
-                   str.push_back(TABLE[(i >> 18) & 0x3f]);
-                   str.push_back(TABLE[(i >> 12) & 0x3f]);
-                   str.push_back(TABLE[(i >> 6) & 0x3f]);
-                   str.push_back(TABLE[i & 0x3f]);
-
-                   n += 3;
-                 }
-                if (n + 1 == 4) {
-                  const unsigned int value =
-                      (static_cast<unsigned int>(tmp[n]) << 8) ;
-                  str.push_back(TABLE[(value >> 10) & 0x3F]);
-                  // 后2为补0
-                  str.push_back(TABLE[(value >> 4) & 0x3F]);
-                }
-                code_hah.swap(str);
-                delete [] tmp;
-           }
-           std::string expire_time="NULL";
-           //这里可能存在sql注入的分享，因此暂时不支持自定义时间
-           if (time!="null") {
-              expire_time="DATE_ADD(NOW(), INTERVAL "+time+" DAY)";
-           }
-            auto sql=SqlConnPool::Instance()->GetConn();
-           // MYSQL_STMT* pre_stmt.get()(mysql_stmt_init(sql.get()));
-            std::shared_ptr<MYSQL_STMT> pre_stmt(mysql_stmt_init(sql.get()),
-               [](MYSQL_STMT* stmt){
-                     if(stmt){
-                        mysql_stmt_close(stmt);
-                     }
-                  });
-            const std::string token_sql = "'" + token.value() + "'";
-
-            const std::string code_sql =
-                has_code == "true" ? "'" + code_hah + "'" : "NULL";
-
-            const std::string order =
-                "INSERT INTO share "
-                "(share_token, file_id, code_hash, expire_time) "
-                "SELECT " +
-                token_sql + ", file_id, " + code_sql +
-                ", "+expire_time+
-                " FROM file "
-                "WHERE user_id = " +
-                std::to_string(user_id) + " AND file_name = ?";
-            MYSQL_BIND bind[1]{};
-
-            unsigned long filename_len =
-                static_cast<unsigned long>(filename.size());
-
-            bind[0].buffer_type = MYSQL_TYPE_STRING;
-            bind[0].buffer = const_cast<char *>(filename.data());
-            bind[0].buffer_length = filename_len;
-            bind[0].length = &filename_len;
-
-            bool file_ok = mysql_stmt_prepare(
-                               pre_stmt.get(), order.data(),
-                               static_cast<unsigned long>(order.size())) == 0 &&
-                           mysql_stmt_bind_param(pre_stmt.get(), bind) == 0 &&
-                           mysql_stmt_execute(pre_stmt.get()) == 0;
-            if (!file_ok) {
-              return std::nullopt;
-            }
-//             if (mysql_stmt_prepare(
-//         pre_stmt.get(),
-//         order.data(),
-//         static_cast<unsigned long>(order.size())) != 0) {
-//     LOG_ERROR("share prepare failed: %s",
-//               mysql_stmt_error(pre_stmt.get()));
-//     return std::nullopt;
-// }
-
-// if (mysql_stmt_bind_param(pre_stmt.get(), bind) != 0) {
-//     LOG_ERROR("share bind failed: %s",
-//               mysql_stmt_error(pre_stmt.get()));
-//     return std::nullopt;
-// }
-
-// if (mysql_stmt_execute(pre_stmt.get()) != 0) {
-//     LOG_ERROR("share execute failed, errno=%u, error=%s",
-//               mysql_stmt_errno(pre_stmt.get()),
-//               mysql_stmt_error(pre_stmt.get()));
-//     return std::nullopt;
-// }
-
-// if (mysql_stmt_affected_rows(pre_stmt.get()) == 0) {
-//     LOG_ERROR(
-//         "share insert matched no file: user_id=%zu, filename=%s",
-//         user_id,
-//         filename.c_str()
-//     );
-//     return std::nullopt;
-// }
-                //插入了几行，看是否存在文件
-                file_ok= mysql_stmt_affected_rows(pre_stmt.get());
-                if (!file_ok) {
-                 //插入失败
-                   return std::nullopt;
-                }
-             return std::make_optional(std::make_pair(token.value(),code_hah));
-}
-//验证码通过进入是否下载html
-bool  File_shared::versity_share_token(const std::string& token,const std::string& code){
-        if (!valid_share_token(token)) {
-           return false;
-        }
-         auto sql=SqlConnPool::Instance()->GetConn();
-    
-          std::shared_ptr<MYSQL_STMT> pre_stmt(mysql_stmt_init(sql.get()),
-               [](MYSQL_STMT* stmt){
-                     if(stmt){
-                        mysql_stmt_close(stmt);
-                     }
-                  });
-
-            const std::string order="SELECT share_id,code_hash from share where share_token=? "
-                                    " AND (expire_time IS NULL OR expire_time > NOW() );";
-
-                MYSQL_BIND bind[1]{};
-
-            unsigned long token_len = static_cast<unsigned long>(token.size());
-
-            bind[0].buffer_type = MYSQL_TYPE_STRING;
-            bind[0].buffer = const_cast<char *>(token.data());
-            bind[0].buffer_length = token_len;
-            bind[0].length = &token_len;
-
-            bool file_ok = mysql_stmt_prepare(
-                               pre_stmt.get(), order.data(),
-                               static_cast<unsigned long>(order.size())) == 0 &&
-                           mysql_stmt_bind_param(pre_stmt.get(), bind) == 0 &&
-                           mysql_stmt_execute(pre_stmt.get()) == 0;
-            if (!file_ok) {
-              return false;
-            }
-                MYSQL_BIND res[2]{};
-                
-                unsigned long share_id;
-                res[0].buffer_type = MYSQL_TYPE_LONGLONG;
-                res[0].buffer = &share_id;
-                res[0].is_unsigned = true;
-
-                unsigned long code_len = 6;
-                std::string code_hash;
-                code_hash.resize(6);
-                bool code_hash_is_null = false;
-                
-                res[1].buffer_type = MYSQL_TYPE_STRING;
-                res[1].buffer = const_cast<char *>(code_hash.data());
-                res[1].buffer_length = code_len;
-                res[1].length = &code_len;
-                res[1].is_null=&code_hash_is_null;
-
-
-                file_ok=mysql_stmt_bind_result(pre_stmt.get(),res)==0&&
-                   mysql_stmt_store_result(pre_stmt.get())==0&&mysql_stmt_fetch(pre_stmt.get())==0;
-
-                 if (!file_ok) {
-                    return false;
-                 }
-                 
-                if (!code_hash_is_null&&code_hash!=code) {
-                    return false;
-                }
-                //code是null或者code正确
-                auto redis_sql=Session::Intense()->GetConn();
-                //key,value
-                std::string share_auth="share_auth:"+sha256_hex(token);
-                std::string value=std::to_string(share_id);
-                const std::string ttl =std::to_string(1800);
-
-                auto reply = static_cast<redisReply *>(redisCommand(
-                    redis_sql.get(),
-                     "SET %b %b EX %s ", 
-                     share_auth.data(),
-                    share_auth.size(), 
-                    value.data(),
-                     value.size(), 
-                     ttl.data()));
-                 //nullptr代表底层客户端出错
-                  if (!reply) {
-                     LOG_ERROR("share_auth creates error");
-                     freeReplyObject(reply);
-                     return  false;
-                  }
-                  if (reply->type != REDIS_REPLY_STATUS ||
-                      std::string(reply->str, reply->len) != "OK") {
-                    LOG_ERROR("share_auth creates error");
-                    freeReplyObject(reply);
-                    return false;
-                  }
-                  freeReplyObject(reply);
-
-                  return true;
-}
-//验证下载时是否有效,随后进入download
-bool  File_shared::versity_doenload(size_t& file_id,  std::string& auth_hash){
-           size_t share_id=0;
-       {
-         auto redis_sql=Session::Intense()->GetConn();
-          auto reply = static_cast<redisReply *>(redisCommand(
-                    redis_sql.get(),
-                     "GET %b  ", 
-                     auth_hash.data(),
-                    auth_hash.size()));
-                 //nullptr代表底层客户端出错
-                  // 表示连接、网络或协议错误，不是 Session 过期
-                  // 应返回或转化为：HTTP/1.1 503 Service Unavailable
-                  if (!reply) {
-                     LOG_ERROR("share_auth select error");
-                     freeReplyObject(reply);
-                     return  false;
-                  }
-        
-                  // REDIS_REPLY_NIL代表失败
-                 
-                  if (reply->type == REDIS_REPLY_NIL) {
-                    // Key 不存在、已被删除或者已经过期
-                    freeReplyObject(reply);
-                    return false;
-                  } else if (reply->type == REDIS_REPLY_STRING) {
-                    // std::uint64_t user_id = 0;
-
-                    const char *begin = reply->str;
-                    const char *end = reply->str + reply->len;
-
-                    const auto [ptr, ec] = std::from_chars(begin, end, share_id);
-
-                    if (ec != std::errc{} && ptr != end && share_id == 0) {
-                      freeReplyObject(reply);
-                      return false;
-                    }
-                  }
-                  freeReplyObject(reply);
-        }
-                 //接下来验证文件是否被取消分享
-                 auto sql=SqlConnPool::Instance()->GetConn();
-                  const std::string order = "SELECT share_token ,file_id from share where share_id="+std::to_string(share_id)+
-                                          " AND (expire_time IS NULL OR expire_time > NOW() );";
-                    
-              bool sussecc=mysql_query(sql.get(), order.c_str());
-              if (sussecc) {
-                  LOG_ERROR("shared cancle");
-                  return false;
-              }
-              MYSQL_RES* res=mysql_store_result(sql.get());
-              if (!res) {
-               LOG_ERROR(" MYSQL_RES create error");
-                  return false;
-              }
-               MYSQL_ROW row = mysql_fetch_row(res);
-               if (!row) {
-                 // SELECT 成功，但没有查询到记录
-                  LOG_DEBUG("share_download fetch error")
-                 mysql_free_result(res);
-                 return false;
-               }
-                unsigned long* len=mysql_fetch_lengths(res);//len[n]每一列的长度
-                    if ("share_auth:"+sha256_hex(std::string(row[0],len[0]))!=auth_hash) {
-                         LOG_DEBUG("share not exits");
-                         return false;
-                    }   
-                file_id=std::stoi(std::string(row[1],len[1]));
-              mysql_free_result(res);
-              return true;
-}
-
- std::string File_shared::vsersity_ShareAccess(const std::string& token){
-    if (!valid_share_token(token)) {
-           return  "";
-        }
-        auto sql=SqlConnPool::Instance()->GetConn();
-      //判断code
-      std::shared_ptr<MYSQL_STMT> pre_stmt(mysql_stmt_init(sql.get()),
-               [](MYSQL_STMT* stmt){
-                     if(stmt){
-                        mysql_stmt_close(stmt);
-                     }
-                  });
-        const std::string order="SELECT code_hash ,share_id from share where share_token=?"
-                                    "  AND (expire_time IS NULL OR expire_time > NOW() );";
-                 bool sussecc=mysql_query(sql.get(), order.c_str());
-               MYSQL_BIND bind[1]{};
-
-            unsigned long token_len = static_cast<unsigned long>(token.size());
-
-            bind[0].buffer_type = MYSQL_TYPE_STRING;
-            bind[0].buffer = const_cast<char *>(token.data());
-            bind[0].buffer_length = token_len;
-            bind[0].length = &token_len;
-
-            bool file_ok = mysql_stmt_prepare(
-                               pre_stmt.get(), order.data(),
-                               static_cast<unsigned long>(order.size())) == 0 &&
-                           mysql_stmt_bind_param(pre_stmt.get(), bind) == 0 &&
-                           mysql_stmt_execute(pre_stmt.get()) == 0;
-            if (!file_ok) {
-              return "";
-            }
-            //加入redis，设置auth-token
-                MYSQL_BIND res[2]{};
-                //getrandom的字符可能无法表示，用base64url有翻译了，就是6B
-                unsigned long code_len = 6;
-                std::string code_hash;
-                code_hash.resize(6);
-                bool code_hash_is_null = false;
-
-                res[0].buffer_type = MYSQL_TYPE_STRING;
-                 res[0].buffer = const_cast<char *>(code_hash.data());
-                 res[0].buffer_length = code_len;
-                 res[0].length = &code_len;
-                 res[0].is_null=&code_hash_is_null;
-                 
-                unsigned long share_id;
-                res[1].buffer_type = MYSQL_TYPE_LONGLONG;
-                res[1].buffer = &share_id;
-                res[1].is_unsigned = true;
-
-                file_ok=mysql_stmt_bind_result(pre_stmt.get(),res)==0&&
-                   mysql_stmt_store_result(pre_stmt.get())==0&&mysql_stmt_fetch(pre_stmt.get())==0;
-
-                 if (!file_ok) {
-                    return "";
-                 }
-                 //会返回1，0的字符
-                  //code是null或者code正确
-                  if (!code_hash_is_null) {
-                         return  "true";
-                  }
-                auto redis_sql=Session::Intense()->GetConn();
-                //key,value
-                std::string share_auth="share_auth:"+sha256_hex(token);
-                std::string value=std::to_string(share_id);
-                const std::string ttl =std::to_string(1800);
-
-                auto reply = static_cast<redisReply *>(redisCommand(
-                    redis_sql.get(),
-                     "SET %b %b EX %s ", 
-                     share_auth.data(),
-                    share_auth.size(), 
-                    value.data(),
-                     value.size(), 
-                     ttl.data()));
-                 //nullptr代表底层客户端出错
-                  if (!reply) {
-                     LOG_ERROR("share_auth creates error");
-                     freeReplyObject(reply);
-                     return  "";
-                  }
-                  if (reply->type != REDIS_REPLY_STATUS ||
-                      std::string(reply->str, reply->len) != "OK") {
-                    LOG_ERROR("share_auth creates error");
-                    freeReplyObject(reply);
-                    return "";
-                  }
-                  freeReplyObject(reply);
-                return  "false";
 }
 
 std::optional<std::vector<ShareListItem>> File_shared::list_shares(
@@ -499,13 +189,7 @@ std::optional<std::vector<ShareListItem>> File_shared::list_shares(
         "DATE_FORMAT(s.created_at,'%Y-%m-%d %H:%i:%s') "
         "FROM share AS s JOIN `file` AS f ON f.file_id=s.file_id "
         "WHERE f.user_id=? ORDER BY s.created_at DESC;";
-    std::shared_ptr<MYSQL_STMT> stmt(
-        mysql_stmt_init(mysql.get()),
-        [](MYSQL_STMT* value) {
-            if (value) {
-                mysql_stmt_close(value);
-            }
-        });
+    Statement stmt(mysql_stmt_init(mysql.get()), mysql_stmt_close);
     if (!stmt) {
         return std::nullopt;
     }
@@ -596,13 +280,7 @@ bool File_shared::cancel_share(std::size_t current_user_id,
         "WHERE f.user_id=? AND f.file_name=? "
         "AND DATE_FORMAT(s.created_at,'%Y-%m-%d %H:%i:%s')=? "
         "LIMIT 2;";
-    std::shared_ptr<MYSQL_STMT> select_stmt(
-        mysql_stmt_init(mysql.get()),
-        [](MYSQL_STMT* value) {
-            if (value) {
-                mysql_stmt_close(value);
-            }
-        });
+    Statement select_stmt(mysql_stmt_init(mysql.get()), mysql_stmt_close);
     if (!select_stmt) {
         return false;
     }
@@ -647,13 +325,7 @@ bool File_shared::cancel_share(std::size_t current_user_id,
 
     const std::string delete_sql =
         "DELETE FROM share WHERE share_id=?;";
-    std::shared_ptr<MYSQL_STMT> delete_stmt(
-        mysql_stmt_init(mysql.get()),
-        [](MYSQL_STMT* value) {
-            if (value) {
-                mysql_stmt_close(value);
-            }
-        });
+    Statement delete_stmt(mysql_stmt_init(mysql.get()), mysql_stmt_close);
     if (!delete_stmt) {
         return false;
     }

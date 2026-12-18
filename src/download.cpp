@@ -7,7 +7,9 @@
 #include <cerrno>
 #include <charconv>
 #include <cstddef>
-#include <ctime>
+#include <cstdlib>
+#include <string_view>
+#include <strings.h>
 #include <fcntl.h>
 #include <memory>
 #include <mysql/field_types.h>
@@ -16,24 +18,18 @@
 #include <string>
 #include <unistd.h>
 
-void Download::parase_filed(std::list<std::string>& list){
-    // path=/file/a.txt
-    // 已经在para_down_File解决
-    filename=list.front();
-    if (list.size() > 1) {
-       range_header= list.back();
-       range_valid=true;
-    }
-    // if (list.size()>1) {
-    //     auto tmp=list.back();
-    //     //range:byte=start-
-    //     //range:byte=start-end
-    //     auto pos=tmp.find_first_of("=");
-    //    //b=1-
-    //    offset=std::stoi(tmp.substr(pos+1,tmp.size()-pos-2));
-    // }
-
+namespace {
+bool ParseRangeNumber(std::string_view text, size_t& value) {
+    const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+    return ec == std::errc{} && ptr == text.data() + text.size();
 }
+}
+
+void Download::set_request(std::string name, std::optional<std::string> range) {
+    filename = std::move(name);
+    range_header = std::move(range);
+}
+
  void Download::init(){
          inited = false;
          filename={};
@@ -50,7 +46,6 @@ void Download::parase_filed(std::list<std::string>& list){
             range_end=0;
             remaining=0;
             //partial=false;
-            range_valid=false;
  }
   Download::~Download(){
       if (fileFd>=0) {
@@ -109,56 +104,39 @@ DownloadResult   Download::openfile(){
      if (file_path.empty()) {
          return DownloadResult::Error;
      }
-         //适配range
-        file_size =static_cast<size_t>(file_size_db);
-       remaining=file_size;
-        range_end = file_size == 0 ? 0 : file_size - 1;
-
-        if (range_valid) {
-            auto pos1=range_header.find_first_of("-");
-            auto pos2=range_header.find_first_of("=");
-            auto tmp=range_header.data();
-            if (pos1+1==range_header.size()) {
-                // Range: bytes=100-
-                
-                std::from_chars(tmp+pos2+1,tmp+pos1,offset);
-               // offset=std::stoi(range_header.substr(pos2+1,pos1-pos2-1));   
-                //sendfile和range的offset都是下标偏移量，数组index
-                range_end=remaining-1;
-            }else if (pos2+1==pos1) {
-                 // Range: bytes=-500,最后500字节
-                 size_t off=0;
-                 std::from_chars(tmp+pos1+1,tmp+range_header.size(),off);
-                 //请求最后n字节，超过即为0
-                //  if (file_size<off ) {
-                //      off=0;
-                //  }else {
-                //      offset=static_cast<size_t>(file_size_db)-off;
-                //  }
-                 offset = off > file_size ? 0 : file_size - off;
-                 range_end=remaining-1;
-            }else {
-               // Range: bytes=100-500
-             //  offset=std::stoi(range_header.substr(pos2+1,pos1-pos2-1));
-               std::from_chars(tmp+pos2+1,tmp+pos1,offset);
-                std::from_chars(tmp+pos1+1,tmp+range_header.size(),range_end);
-              // range_end=std::stoi(range_header.substr(pos1+1));
-            }
-            if (file_size<=offset) {
-                      return DownloadResult::RangeError;
-                }
-              //与上面一样，进行截断
-             if (range_end>=file_size) {
-                range_end=file_size-1;
-             }
-             if (offset>range_end) {
-                 return DownloadResult::RangeError;
-             }
-             remaining= range_end-offset+1;
-             //0-0就是发生第一个字节
-            // remaining=range_end==0&&range_start==0?0:range_end-offset+1;
-             range_start=offset;
+    file_size = file_size_db;
+    remaining = file_size;
+    if (range_header) {
+        std::string_view range = *range_header;
+        if (file_size == 0 || range.size() < 6 || strncasecmp(range.data(), "bytes=", 6) != 0) {
+            return DownloadResult::RangeError;
         }
+        range.remove_prefix(6);
+        const auto dash = range.find('-');
+        if (dash == std::string_view::npos) {
+            return DownloadResult::RangeError;
+        }
+        const auto end = range.substr(dash + 1);
+        range_end = file_size - 1;
+        if (dash == 0) {
+            size_t suffix;
+            if (!ParseRangeNumber(end, suffix) || suffix == 0) {
+                return DownloadResult::RangeError;
+            }
+            offset = file_size - std::min(suffix, file_size);
+        } else {
+            if (!ParseRangeNumber(range.substr(0, dash), offset) ||
+                (!end.empty() && !ParseRangeNumber(end, range_end))) {
+                return DownloadResult::RangeError;
+            }
+            range_end = std::min(range_end, file_size - 1);
+            if (offset > range_end) {
+                return DownloadResult::RangeError;
+            }
+        }
+        range_start = offset;
+        remaining = range_end - offset + 1;
+    }
         fileFd=::open(file_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
         if (fileFd<0 ) {
            return DownloadResult::Error;
@@ -216,36 +194,25 @@ size_t Download::get_range_end(){
   return  range_end;
 }
  bool Download::get_range_valid(){
-  return range_valid;
+  return range_header.has_value();
  }
 std::string Download::get_filename(){
     return filename;
 }
-bool Download::share_init(size_t& file_id){
-           auto sql=SqlConnPool::Instance()->GetConn();
-                  const std::string order = "SELECT user_id ,file_name from file where file_id="+std::to_string(file_id);
-                    
-              bool sussecc=mysql_query(sql.get(), order.c_str());
-              if (sussecc) {
-                  LOG_ERROR("share down_init select error");
-                  return false;
-              }
-              MYSQL_RES* res=mysql_store_result(sql.get());
-              if (!res) {
-               LOG_ERROR(" MYSQL_RES create error");
-                  return false;
-              }
-                MYSQL_ROW row = mysql_fetch_row(res);
-               if (!row) {
-                 // SELECT 成功，但没有查询到记录
-                  LOG_DEBUG("share_download fetch error")
-                 mysql_free_result(res);
-                 return false;
-               }
-                unsigned long* len=mysql_fetch_lengths(res);//len[n]每一列的长度
-                   
-                user_id=std::stoi(std::string(row[0],len[0]));
-                filename=std::string(row[1],len[1]);
-              mysql_free_result(res);
-              return true;
+bool Download::share_init(size_t file_id) {
+    auto sql = SqlConnPool::Instance()->GetConn();
+    const std::string query = "SELECT user_id,file_name FROM file WHERE file_id=" +
+        std::to_string(file_id);
+    if (!sql || mysql_query(sql.get(), query.c_str()) != 0) {
+        return false;
+    }
+    std::unique_ptr<MYSQL_RES, decltype(&mysql_free_result)> result(
+        mysql_store_result(sql.get()), mysql_free_result);
+    MYSQL_ROW row = result ? mysql_fetch_row(result.get()) : nullptr;
+    if (!row) {
+        return false;
+    }
+    user_id = std::strtoull(row[0], nullptr, 10);
+    filename.assign(row[1], mysql_fetch_lengths(result.get())[1]);
+    return true;
 }

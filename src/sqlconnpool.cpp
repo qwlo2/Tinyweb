@@ -1,11 +1,18 @@
 #include "sqlconnpool.h"
 #include "log.h"
 #include <cerrno>
+#include <stdexcept>
 #include <utility>
 
 SqlConnPool::SqlConnPool() = default;
 SqlConnPool::~SqlConnPool() {
-    ClosePool();
+    while (!connQue_.empty()) {
+        connQue_.pop();
+    }
+    if (is_inited) {
+        sem_destroy(&semId_);
+    }
+    mysql_library_end();
 }
 
 SqlConnPool* SqlConnPool::Instance() {
@@ -62,28 +69,20 @@ int SqlConnPool::GetFreeConnCount() {
     return static_cast<int>(connQue_.size());
 }
 
-void SqlConnPool::ClosePool() {
-    std::lock_guard lock(mutex_);
-    while (!connQue_.empty()) {
-        connQue_.pop();
-    }
-    mysql_library_end();
-    sem_destroy(&semId_);
-}
-
 void SqlConnPool::Init(const char* host, int port, const char* user, const char* pwd,
                        const char* dbName, int connSize) {
     assert(connSize > 0);
-    sem_init(&semId_, 0, connSize);
     for (int i = 0; i < connSize; ++i) {
         auto conn = std::make_unique<Connection>();
         conn->db.reset(mysql_init(nullptr));
         if (!conn->db || !mysql_real_connect(conn->db.get(), host, user, pwd, dbName,
                                               port, nullptr, 0)) {
-            LOG_ERROR("mysql connect error");
-            return;
+            throw std::runtime_error("MySQL connection failed");
         }
         connQue_.push(std::move(conn));
+    }
+    if (sem_init(&semId_, 0, connSize) != 0) {
+        throw std::runtime_error("MySQL semaphore initialization failed");
     }
     is_inited = true;
     LOG_INFO("Connecting MySQL: host=%s, port=%d, user=%s, db=%s", host, port, user, dbName);

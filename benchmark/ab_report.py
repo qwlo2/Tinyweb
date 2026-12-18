@@ -23,8 +23,9 @@ def aggregate(rows, repeats):
         if set(samples) != expected or any(row["failed_requests"] or not row["successful_requests"]
                                            for row in samples.values()):
             continue
-        for metric in METRICS:
-            values = [[samples[r, v][metric] for r in range(1, repeats + 1)] for v in "AB"]
+        stages = tuple(k for k in samples[1, "A"] if k.startswith("stage_"))
+        for metric in METRICS + stages:
+            values = [[samples[r, v].get(metric) for r in range(1, repeats + 1)] for v in "AB"]
             if any(None in series for series in values):
                 continue
             a, b = values
@@ -38,6 +39,14 @@ def aggregate(rows, repeats):
 def report(result):
     meta = json.loads((result / "manifest.json").read_text())
     rows = [json.loads(line) for line in (result / "runs.jsonl").read_text().splitlines()]
+    for row in rows:
+        if row["case"] != "mixed" or row["failed_requests"]:
+            continue
+        path = result / row["id"] / "batch.stages.json"
+        if path.is_file():  # 旧版批次只记录整笔事务
+            data = json.loads(path.read_text())
+            for name, values in zip(data["columns_ms"], zip(*data["samples"])):
+                row[f"stage_{name}_mean_ms"] = statistics.fmean(values)
     summary = list(aggregate(rows, meta["rounds"]))
     lines = ["# Tinyweb A/B", "", f"状态 {meta['state']} · {meta['profile']} · {meta['mode']}",
              f"基线 {meta['baseline']}，工作区输入摘要 {meta.get('B', '未生成')}。",

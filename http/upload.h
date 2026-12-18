@@ -30,7 +30,6 @@ class UploadFile{
     private:
         bool release_part();
         size_t user_id;
-        int file_id;
         size_t writed_size;
         std::string end_boundary;
         EVP_MD_CTX* hash_ctx_ { nullptr};
@@ -66,7 +65,6 @@ class UploadFile{
        //获取256bit并转化为16进制字符
        bool  finishHash(std::string& hash_hex);
        //hash_hex从256bit转化为32字节16进制的字符
-       std::string ToHex( const unsigned char* digest,unsigned int length); 
 
        //将文件进行落盘，并决定是新增object还是增加引用数量
        bool rename_file(const FileRouter::ObjectLocation& object);
