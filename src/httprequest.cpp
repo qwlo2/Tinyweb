@@ -54,8 +54,7 @@ ParseResult HttpRequest::parse(Buffer& buff){
             if(lineLen>MAX_REQUEST_LINE_SIZE){
                 return ParseResult::PayloadTooLarge;
             }
-            std::string line(buff.Peek(),lineLen);
-            auto ret=ParseRequestLine_(line);
+            auto ret=ParseRequestLine_(std::string_view(buff.Peek(),lineLen));
             buff.RetrieveUntil(lineend+2);
             if(ret!=ParseResult::Complete){
                 return ret;
@@ -83,32 +82,28 @@ ParseResult HttpRequest::parse(Buffer& buff){
             if(headerBytes_+consumedLen>MAX_HEADER_TOTAL_SIZE){
                 return ParseResult::PayloadTooLarge;
             }
-            //最后一个/r/n和peek重合，因此为empty
-            std::string line(buff.Peek(),lineLen);
-            //把剩下2个去除
+            // 解析器仅在消费缓冲区之前借用这一行；保存的字段仍归请求所有。
+            auto ret = ParseResult::Complete;
+            if (lineLen != 0) {
+                ret = ++headerCount_ > MAX_HEADER_COUNT
+                    ? ParseResult::PayloadTooLarge
+                    : ParseHeader_(std::string_view(buff.Peek(), lineLen));
+            }
             buff.RetrieveUntil(lineend+2);
             headerBytes_+=consumedLen;
-             //如果有body，即使超过MAX_HEADER_COUNT，也不管
-             //在line空时，已经解析完所有
-            if(line.empty()){
-                if (contentLength_ > 0) {
-                    state_ = route_ == RouteType::Upload ? PARSE_STATE::FILR_BODY : PARSE_STATE::BODY;
-                    continue;
-                }
-                //在 Header 遇到空行、又没有 body 时,parseResult()被跳过
-                state_=PARSE_STATE::FINISH;
-                LOG_DEBUG("[%s], [%s], [%s]", method_, path_.c_str(), version_.c_str());
-                return ParseResult::Complete;
-            }
-            
-            if(++headerCount_>MAX_HEADER_COUNT){
-                return ParseResult::PayloadTooLarge;
-            }
-            auto ret=ParseHeader_(line);
             if(ret!=ParseResult::Complete){
                 return ret;
             }
-            continue;
+            if (lineLen != 0) {
+                continue;
+            }
+            if (contentLength_ > 0) {
+                state_ = route_ == RouteType::Upload ? PARSE_STATE::FILR_BODY : PARSE_STATE::BODY;
+                continue;
+            }
+            state_=PARSE_STATE::FINISH;
+            LOG_DEBUG("[%s], [%s], [%s]", method_, path_.c_str(), version_.c_str());
+            return ParseResult::Complete;
         }
         if (state_ == PARSE_STATE::FILR_BODY) {
             // 上传正文由 UploadFile 流式消费。
@@ -188,13 +183,13 @@ bool HttpRequest::IsKeepAlive() const {
     return false;
 }
 //下载时的GET /file/a.txt HTTP/1.1，path取出filename在download的paradoen中进行
-ParseResult HttpRequest::ParseRequestLine_(const std::string& line){
+ParseResult HttpRequest::ParseRequestLine_(std::string_view line){
    
-    auto first = line.find(" ");
+    auto first = line.find(' ');
     if (first == std::string::npos || first == 0) {
       return ParseResult::BadRequest;
     }
-    auto second = line.find(" ", first + 1);
+    auto second = line.find(' ', first + 1);
     if (second == std::string::npos) {
       return ParseResult::BadRequest;
     }
@@ -202,7 +197,7 @@ ParseResult HttpRequest::ParseRequestLine_(const std::string& line){
     return ParseResult::BadRequest;
     }
 
-    std::string  method=line.substr(0,first);
+    const auto method=line.substr(0,first);
     if (method == "GET") {
       method_ = HttpMethod::GET;
     } else if (method == "POST") {
@@ -225,7 +220,7 @@ ParseResult HttpRequest::ParseRequestLine_(const std::string& line){
     return ParseResult::Complete;
 
 }
-ParseResult HttpRequest::ParseHeader_(const std::string& line){
+ParseResult HttpRequest::ParseHeader_(std::string_view line){
      size_t pos=line.find(':');
     if(pos==std::string::npos||pos==0){
         return ParseResult::BadRequest;
@@ -233,14 +228,14 @@ ParseResult HttpRequest::ParseHeader_(const std::string& line){
     //检测k是否标准，不能有空格和tab（其他的也不能，只是没有检测）
     //Cookie: name=qiu; theme=dark，v可以（不能有换行、NUL 和非法控制字符）
     //=时kv的左右2边可以有空格，但是k里面不能有，v可以有
-    std::string key=Trim_(line.substr(0,pos));
+    auto key=Trim_(line.substr(0,pos));
     for(char ch:key){
         if(ch==' '||ch=='\t'){
             return ParseResult::BadRequest;
         }
     }
 
-    std::string value=Trim_(line.substr(pos+1));
+    auto value=Trim_(line.substr(pos+1));
     std::string lowerKey=ToLower_(key);
 
     if(lowerKey=="content-length"){
@@ -283,14 +278,11 @@ ParseResult HttpRequest::ParseHeader_(const std::string& line){
            value=Trim_(line.substr(pos+1));
            lowerKey=ToLower_(key);
     }
-    // if (lowerKey=="cookie") {
-    //   value= value.substr(value.find_first_of("=")+1);
-    // }
-    header_[lowerKey]=value;
+    header_[std::move(lowerKey)].assign(value);
     return ParseResult::Complete;
 }
 
-std::string HttpRequest::Trim_(const std::string& str){
+std::string_view HttpRequest::Trim_(std::string_view str){
     size_t begin=0;
     while(begin<str.size()&&std::isspace(static_cast<unsigned char>(str[begin]))){
         ++begin;
@@ -303,11 +295,8 @@ std::string HttpRequest::Trim_(const std::string& str){
     return str.substr(begin,end-begin);
 }
 //http的k大小写不分，全部转为小写，而v有时候需要大写
-std::string HttpRequest::ToLower_(std::string str){
-    // std::transform(str.begin(),str.end(),str.begin(),[](unsigned char ch){
-    //     return static_cast<char>(std::tolower(ch));
-    // });
-    // return str;
+std::string HttpRequest::ToLower_(std::string_view value){
+    std::string str(value);
     //把所有大写变小写
     for (char& ch : str) {
         if (ch >= 'A' && ch <= 'Z') {
@@ -317,7 +306,7 @@ std::string HttpRequest::ToLower_(std::string str){
     return str;
 }
 
-bool HttpRequest::ParseContentLength_(const std::string& value, size_t& len) {
+bool HttpRequest::ParseContentLength_(std::string_view value, size_t& len) {
     const auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), len);
     return ec == std::errc{} && ptr == value.data() + value.size();
 }
@@ -539,10 +528,6 @@ const std::string& HttpRequest::route_token() const {
     //   /share/<token>/login
     std::string_view rest =
         std::string_view(path_).substr(SHARE_PREFIX.size());
-
-    if (rest.empty()) {
-        return;
-    }
 
     const size_t slash = rest.find('/');
 

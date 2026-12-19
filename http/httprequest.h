@@ -4,6 +4,7 @@
 #include <list>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include "Auth.h"
 #include "buffer.h"
@@ -88,8 +89,8 @@ public:
 
 const std::string& route_token() const;
 private:
-    ParseResult ParseRequestLine_(const std::string& line);//行
-    ParseResult ParseHeader_(const std::string& line);//头
+    ParseResult ParseRequestLine_(std::string_view line);//行
+    ParseResult ParseHeader_(std::string_view line);//头
     void ParseBody_(const std::string& line);//体
     //废弃
 
@@ -104,9 +105,9 @@ private:
     
    // =时kv的左右2边可以有空格，但是k里面不能有，v可以有
    //：时k与：要紧挨，其他与=相同
-    static std::string Trim_(const std::string& str);
-    static std::string ToLower_(std::string str);
-    static bool ParseContentLength_(const std::string& value, size_t& len);
+    static std::string_view Trim_(std::string_view str);
+    static std::string ToLower_(std::string_view value);
+    static bool ParseContentLength_(std::string_view value, size_t& len);
 
     static constexpr size_t MAX_REQUEST_LINE_SIZE = 8 * 1024;
     static constexpr size_t MAX_HEADER_TOTAL_SIZE = 64 * 1024;

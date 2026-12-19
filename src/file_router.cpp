@@ -60,8 +60,13 @@ std::string FileRouter::ObjectKey(std::string_view hash) {
     if (!IsHash(hash)) {
         return {};
     }
-    return (fs::path(kObjectPrefix) / hash.substr(0, 2) / hash.substr(2, 2) / hash)
-        .generic_string();
+    std::string key;
+    key.reserve(kObjectPrefix.size() + 6 + hash.size());  // "ab/cd/" and the full hash
+    key.append(kObjectPrefix);
+    key.append(hash.substr(0, 2)).push_back('/');
+    key.append(hash.substr(2, 2)).push_back('/');
+    key.append(hash);
+    return key;
 }
 
 fs::path FileRouter::ResolveObject(std::string_view key) const {
