@@ -36,6 +36,18 @@ class PairTests(unittest.TestCase):
         self.assertEqual(len(plan), 20)
         self.assertTrue(all(s["workers"] <= 2 for s in plan))
 
+    def test_contention_uses_independent_client_groups(self):
+        with patch.object(sys, "argv", ["run_ab.py", "--cases", "contention", "--workers", "56",
+                                       "--downloaders", "8", "--sizes", "524288"]):
+            args = arguments()
+        self.assertEqual(args.downloaders, 8)
+        self.assertEqual([(s["workers"], s["size"]) for s in matrix(args)], [(56, 524288)] * 2)
+        rows = [sample(v, 1, 100) | dict(case="contention", upload_qps=40, download_qps=60,
+                                        tmp_peak=7, fd_peak=90) for v in "AB"]
+        metrics = {r["metric"]: r["B"] for r in aggregate(rows, 1)}
+        self.assertEqual([metrics[k] for k in ("upload_qps", "download_qps", "tmp_peak", "fd_peak")],
+                         [40, 60, 7, 90])
+
     def test_medians_and_spread(self):
         rows = [sample(v, n, qps + offset) for v, offset in (("A", 0), ("B", 25))
                 for n, qps in enumerate((100, 101, 95), 1)]

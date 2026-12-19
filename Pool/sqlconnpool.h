@@ -15,6 +15,7 @@ public:
         using Statement = std::unique_ptr<MYSQL_STMT, decltype(&mysql_stmt_close)>;
         std::unique_ptr<MYSQL, decltype(&mysql_close)> db{nullptr, mysql_close};
         Statement download{nullptr, mysql_stmt_close};
+        Statement listFiles{nullptr, mysql_stmt_close};
         Statement insertFile{nullptr, mysql_stmt_close};
 
         MYSQL_STMT* prepare(Statement& slot, std::string_view sql);

@@ -5,6 +5,7 @@
 #include "sha256.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -25,6 +26,9 @@
 
 namespace {
 
+// 只提供文件池调度提示，对象发布和删除仍由分片锁互斥。
+std::atomic<unsigned> publishWaiters{0};
+
 std::mutex& ObjectMutex(std::string_view hash) {
     static std::array<std::mutex, 256> locks;
     const auto digit = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; };
@@ -39,27 +43,6 @@ bool SyncFileData(int fd) {
         result = ::fdatasync(fd);
     } while (result == -1 && errno == EINTR);
     return result == 0;
-}
-
-bool SyncDirectory(const std::filesystem::path& directory) {
-    const int dir_fd = ::open(
-        directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dir_fd == -1) {
-        return false;
-    }
-
-    int sync_result;
-    do {
-        sync_result = ::fsync(dir_fd);
-    } while (sync_result == -1 && errno == EINTR);
-    const int sync_errno = errno;
-
-    const int close_result = ::close(dir_fd);
-    if (sync_result == -1) {
-        errno = sync_errno;
-        return false;
-    }
-    return close_result == 0;
 }
 
 void LogCleanupError(const char* operation, const std::filesystem::path& path, int error) {
@@ -80,6 +63,10 @@ bool RemoveFileIfExists(const std::filesystem::path& path) {
 
 }  // namespace
 
+
+bool UploadFile::HasPublishWaiters() {
+    return publishWaiters.load(std::memory_order_relaxed) != 0;
+}
 
 void UploadFile::parase_filed(){
      int i=1;
@@ -265,13 +252,17 @@ Upload UploadFile::handle_upload_file(Buffer& readBuff_){
            return  ret;
          }
         if (sta==MultipartState::Finished) {
-              //rename,sync
           std::string hash_hex;
           if (!finishHash(hash_hex)) {
               return Upload::UploadError;
           }
           {
-              std::lock_guard lock(ObjectMutex(hash_hex));
+              std::unique_lock lock(ObjectMutex(hash_hex), std::try_to_lock);
+              if (!lock) {
+                  publishWaiters.fetch_add(1, std::memory_order_relaxed);
+                  lock.lock();
+                  publishWaiters.fetch_sub(1, std::memory_order_relaxed);
+              }
               const auto object = FileRouter::Instance().PrepareObject(hash_hex);
               if (!object || !rename_file(*object)) {
                   return Upload::UploadError;
@@ -324,21 +315,21 @@ bool UploadFile::finishHash(std::string& hash_hex) {
 }
  bool UploadFile::rename_file(const FileRouter::ObjectLocation& object){
     const auto& path = object.path;
-    if (object.created_shards &&
-        (!SyncDirectory(FileRouter::Instance().ObjectDir()) ||
-         !SyncDirectory(path.parent_path().parent_path()))) {
-        // Roll back the newly created empty leaf so a retry syncs both parents.
-        if (::rmdir(path.parent_path().c_str()) != 0) {
-            LogCleanupError("cannot remove unsynced shard", path.parent_path(), errno);
+    const auto shard = path.parent_path();
+    if (!object.created_shards) {
+        struct stat status{};
+        if (::lstat(path.c_str(), &status) == 0) {
+            return S_ISREG(status.st_mode) && release_part() && add_or_increment_object(object, false);
+        }
+        if (errno != ENOENT) return false;
+    } else if (!FileRouter::SyncDirectory(shard.parent_path())) {
+        // 删除本次新建的空目录，让下次创建时重新同步父目录。
+        if (::rmdir(shard.c_str()) != 0) {
+            LogCleanupError("cannot remove unsynced shard", shard, errno);
         }
         return false;
     }
-
-    struct stat status{};
-    if (::lstat(path.c_str(), &status) == 0) {
-        return S_ISREG(status.st_mode) && release_part() && add_or_increment_object(object, false);
-    }
-    if (errno != ENOENT || !SyncFileData(file_fd) ||
+    if (!SyncFileData(file_fd) ||
         ::close(std::exchange(file_fd, -1)) != 0) {
         return false;
     }
@@ -347,8 +338,8 @@ bool UploadFile::finishHash(std::string& hash_hex) {
         return false;
     }
     temp_path.clear();
-    if (!SyncDirectory(path.parent_path()) ||
-        !SyncDirectory(FileRouter::Instance().TempDir())) {
+    if (!FileRouter::SyncDirectory(shard) ||
+        !FileRouter::SyncDirectory(FileRouter::Instance().TempDir())) {
         if (!RemoveFileIfExists(path)) {
             LogCleanupError("cannot remove unsynced object", path, errno);
         }
@@ -443,32 +434,45 @@ bool UploadFile::finishHash(std::string& hash_hex) {
 
 std::optional<std::vector<FileListItem>> UploadFile::list_files(
     std::size_t current_user_id) {
-    auto mysql = SqlConnPool::Instance()->GetConn();
-    if (!mysql) {
+    auto conn = SqlConnPool::Instance()->Acquire();
+    if (!conn) {
         return std::nullopt;
     }
-
-    // Only the numeric user ID from the session is interpolated.
-    const std::string sql =
+    auto* stmt = conn->prepare(conn->listFiles,
         "SELECT f.file_id,f.file_name,o.file_size "
         "FROM `file` AS f JOIN object AS o ON o.object_id=f.object_id "
-        "WHERE f.user_id=" + std::to_string(current_user_id) + " ORDER BY f.file_id DESC";
-    if (mysql_query(mysql.get(), sql.c_str()) != 0) {
-        return std::nullopt;
-    }
-    std::unique_ptr<MYSQL_RES, decltype(&mysql_free_result)> result(
-        mysql_store_result(mysql.get()), mysql_free_result);
-    if (!result) {
+        "WHERE f.user_id=? ORDER BY f.file_id DESC");
+
+    std::uint64_t uid = current_user_id;
+    MYSQL_BIND user{};
+    user.buffer_type = MYSQL_TYPE_LONGLONG;
+    user.buffer = &uid;
+    user.is_unsigned = true;
+
+    std::uint64_t id, size;
+    char name[255 * 4];  // VARCHAR(255), utf8mb4
+    unsigned long length;
+    MYSQL_BIND columns[3]{};
+    columns[0].buffer_type = columns[2].buffer_type = MYSQL_TYPE_LONGLONG;
+    columns[0].is_unsigned = columns[2].is_unsigned = true;
+    columns[0].buffer = &id;
+    columns[2].buffer = &size;
+    columns[1].buffer_type = MYSQL_TYPE_STRING;
+    columns[1].buffer = name;
+    columns[1].buffer_length = sizeof(name);
+    columns[1].length = &length;
+    if (!stmt || mysql_stmt_bind_param(stmt, &user) != 0 ||
+        mysql_stmt_bind_result(stmt, columns) != 0 || mysql_stmt_execute(stmt) != 0) {
         return std::nullopt;
     }
 
     std::vector<FileListItem> files;
-    files.reserve(mysql_num_rows(result.get()));
-    while (MYSQL_ROW row = mysql_fetch_row(result.get())) {
-        files.push_back(FileListItem{
-            std::strtoull(row[0], nullptr, 10),
-            std::string(row[1], mysql_fetch_lengths(result.get())[1]),
-            std::strtoull(row[2], nullptr, 10)});
+    int status;
+    while ((status = mysql_stmt_fetch(stmt)) == 0) {
+        files.push_back({id, std::string(name, length), size});
+    }
+    if (mysql_stmt_free_result(stmt) != 0 || status != MYSQL_NO_DATA) {
+        return std::nullopt;
     }
     return files;
 }

@@ -42,6 +42,7 @@ class UploadFile{
          std::list<std::string> file_filed;//字节流不一定每次都一定是kv成对出现
         MultipartState sta={MultipartState::PartHeaders};
     public:
+       static bool HasPublishWaiters();
        void init();
        void file_part_init();
        ~UploadFile();

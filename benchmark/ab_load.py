@@ -1,6 +1,7 @@
 """Workload definitions shared by the two snapshots. All requests use loopback."""
 import hashlib
 import json
+import os
 import secrets
 import socket
 import subprocess as sp
@@ -8,7 +9,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection, HTTPException, parse_headers
 from http.cookies import SimpleCookie
-from threading import Barrier
+from threading import Barrier, Event
 from urllib.parse import urlencode
 
 from ab_env import HOST, ROOT
@@ -117,11 +118,17 @@ def check_file_bindings(port, cookie):
                     raise ValueError("download returned the wrong owner's file or stale data")
         for owner in (cookie, other):
             files = json.loads(request(conn, "/file", owner)[0])["files"]
-            if {f["file_name"] for f in files} != {n for u, n, _ in items if u == owner}:
-                raise ValueError("file list did not match the current owner")
+            expected = [(name, len(data)) for user, name, data in reversed(items) if user == owner]
+            if [(f["file_name"], f["file_size"]) for f in files] != expected:
+                raise ValueError("file list owner, order or size mismatch")
+            # Reusing the connection must not reuse the previous request's identity.
+            request(conn, "/file", status=401)
+            request(conn, "/file", "invalid-session", status=401)
             for item in files:
                 form = urlencode({"file_id": item["file_id"]}).encode()
                 request(conn, "/file/delete", owner, [form])
+            if json.loads(request(conn, "/file", owner)[0])["files"]:
+                raise ValueError("stale file list after deletion")
         request(conn, "/logout", other, body=[])
         request(conn, "/file", other, status=401)
         request(conn, "/file", cookie)
@@ -143,6 +150,37 @@ def check_share(port, cookie):
             raise ValueError("分享下载内容不一致")
         item, = json.loads(request(conn, "/file", cookie)[0])["files"]
         request(conn, "/file/delete", cookie, [urlencode({"file_id": item["file_id"]}).encode()])
+    finally:
+        conn.close()
+
+
+def check_transfer_boundaries(port, cookie):
+    """Check sendfile budget boundaries and Range state on a reused connection."""
+    conn = HTTPConnection(HOST, port, timeout=15)
+    data = hashlib.shake_256(b"Tinyweb transfer test").digest(524288)
+    try:
+        sizes = (0, 1, 262143, 262144, 262145, 524288)
+        for size in sizes:
+            name = f"boundary-{size}.bin"
+            upload(conn, cookie, name, data[:size], b"")
+            body, fields = request(conn, "/file/" + name, cookie)
+            if fields["Content-Length"] != str(size) or body != data[:size]:
+                raise ValueError(f"完整下载长度或内容不符 {size}")
+
+        path = "/file/boundary-524288.bin"
+        for spec, start, end in (("0-0", 0, 0), ("262143-262144", 262143, 262144),
+                                 ("262144-", 262144, 524287), ("-500", 523788, 524287)):
+            body, fields = request(conn, path, cookie, headers={"Range": "bytes=" + spec}, status=206)
+            if fields["Content-Range"] != f"bytes {start}-{end}/524288" or body != data[start:end + 1]:
+                raise ValueError(f"Range 区间或内容不符 {spec}")
+        original = conn.sock
+        _, fields = request(conn, path, cookie, headers={"Range": "bytes=524288-"}, status=416)
+        if fields["Content-Range"] != "bytes */524288":
+            raise ValueError("416 响应未提供正确的文件长度")
+        body, fields = request(conn, path, cookie)
+        if original is None or conn.sock is not original or "Content-Range" in fields or body != data:
+            raise ValueError("416 后未在同一连接上恢复完整下载")
+        return len(sizes)
     finally:
         conn.close()
 
@@ -200,6 +238,55 @@ def reads(port, path, work, workers, seconds, rate, raw):
         row["qps"] *= row["successful_requests"] / row["total_requests"]
     row["total_requests"] += row["socket_errors"]
     return row
+
+
+def contention(port, cookie, payload, uploads, downloads, seconds, pid, root, raw):
+    """Independent clients uploading the same object and reading its seed copy."""
+    ready = Barrier(uploads + downloads + 1, timeout=15)
+    stop = Event()
+
+    def worker(index):
+        conn = HTTPConnection(HOST, port, timeout=30)
+        samples = []
+        try:
+            ready.wait()
+            while not stop.is_set():
+                start = time.perf_counter()
+                if index < uploads:
+                    upload(conn, cookie, f"copy-{index}-{len(samples)}.bin", payload, b"")
+                elif request(conn, "/file/seed.bin", cookie)[0] != payload:
+                    raise ValueError("并发下载内容不匹配")
+                samples.append((time.perf_counter() - start) * 1000)
+        finally:
+            conn.close()
+        return samples
+
+    tmp_peak = fd_peak = 0
+    with ThreadPoolExecutor(max_workers=uploads + downloads) as pool:
+        jobs = [pool.submit(worker, i) for i in range(uploads + downloads)]
+        try:
+            ready.wait()
+            begin = time.perf_counter()
+            while time.perf_counter() - begin < seconds:
+                tmp_peak = max(tmp_peak, len(os.listdir(root / "data/tmp")))
+                fd_peak = max(fd_peak, len(os.listdir(f"/proc/{pid}/fd")))
+                time.sleep(.01)
+        finally:
+            stop.set()
+        groups = [job.result() for job in jobs]
+        elapsed = time.perf_counter() - begin
+    raw.write_text(json.dumps(groups))
+    if not all(groups):
+        raise RuntimeError("存在未完成任何请求的客户端")
+    up = [t for group in groups[:uploads] for t in group]
+    down = [t for group in groups[uploads:] for t in group]
+    count = len(up) + len(down)
+    return dict(duration_seconds=elapsed, total_requests=count, successful_requests=count,
+                failed_requests=0, qps=count / elapsed, transfer_mib_s=count * len(payload) / MIB / elapsed,
+                upload_count=len(up), upload_qps=len(up) / elapsed, download_qps=len(down) / elapsed,
+                upload_p99_ms=percentile(up, .99), download_p99_ms=percentile(down, .99),
+                tmp_peak=tmp_peak, fd_peak=fd_peak,
+                **{f"latency_p{p}_ms": percentile(up + down, p / 100) for p in (50, 95, 99)})
 
 
 def batch(port, case, cookies, payload, workers, count, phase, raw):

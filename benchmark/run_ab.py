@@ -19,7 +19,7 @@ from pathlib import Path
 
 import ab_env as env
 from ab_load import (BATCH, READ, MIB, batch, check_file_bindings, check_pipeline,
-                     check_share, prepare, reads, register)
+                     check_share, check_transfer_boundaries, contention, prepare, reads, register)
 from ab_report import report
 from run_benchmark import (ResourceSampler, detect_cpu_model, parse_positive_int_list,
                            read_process_sample)
@@ -31,7 +31,8 @@ def arguments():
     baseline = parser.add_mutually_exclusive_group()
     baseline.add_argument("--baseline", default="626ff0f")
     baseline.add_argument("--baseline-dir", type=Path, help="trusted pre-change source snapshot")
-    parser.add_argument("--cases", nargs="+", choices=READ + BATCH, default=READ + BATCH)
+    parser.add_argument("--cases", nargs="+", choices=READ + BATCH + ("contention",), default=READ + BATCH)
+    parser.add_argument("--downloaders", type=int, default=4, help="extra download clients for contention")
     parser.add_argument("--workers", type=parse_positive_int_list)
     parser.add_argument("--sizes", type=parse_positive_int_list, help="payload bytes, comma separated")
     parser.add_argument("--rounds", type=int)
@@ -52,11 +53,11 @@ def arguments():
             setattr(args, name, default)
         if getattr(args, name) < 1:
             parser.error(f"{name} must be positive")
-    if args.jobs < 1 or args.rate < 0:
-        parser.error("jobs must be positive and rate non-negative")
+    if args.jobs < 1 or args.downloaders < 1 or args.rate < 0:
+        parser.error("jobs and downloaders must be positive and rate non-negative")
     if args.mode == "strace" and args.seconds + args.warmup > 30:
         parser.error("strace writes temporary traces; use --seconds 10 --warmup 2 or shorter")
-    if args.rate and (args.seconds < 20 or args.warmup < 10 or set(args.cases).intersection(BATCH)):
+    if args.rate and (args.seconds < 20 or args.warmup < 10 or set(args.cases).difference(READ)):
         parser.error("wrk2 requires read-only cases, --seconds >=20 and --warmup >=10")
     if args.sizes and (min(args.sizes) < 262144 or max(args.sizes) > 100 * MIB):
         parser.error("sizes must be between 262144 and 104857600 bytes")
@@ -73,7 +74,7 @@ def matrix(args):
         smoke = args.profile == "smoke"
         workers = args.workers or ([2] if smoke else ([1, 32, 128] if case in READ else [1, 4]))
         sizes = [0] if case in ("keep", "close") else [262144]
-        if case in ("download", "range", *BATCH):
+        if case in ("download", "range", "contention", *BATCH):
             sizes = args.sizes or ([262144] if smoke else [262144, 8 * MIB])
         for size in sizes:
             for concurrency in workers:
@@ -165,13 +166,17 @@ def statement_counts(sock):
 def trial(args, spec, pid, root, port, out, sock):
     case, workers, size = spec["case"], spec["workers"], spec["size"]
     users = min(workers, 4) if case in ("duplicate", "mixed") else 1
-    cookies, payload, path = prepare(port, case, users, size, root)
+    workload = "duplicate" if case == "contention" else case
+    cookies, payload, path = prepare(port, workload, users, size, root)
 
     def load(warm):
         if case in READ:
             return reads(port, path, root, workers, args.warmup if warm else args.seconds,
                          args.rate, out / ("warmup.txt" if warm else "wrk.txt"))
-        return batch(port, case, cookies, payload, workers, workers if warm else args.count,
+        if case == "contention" and not warm:
+            return contention(port, cookies[0], payload, workers, args.downloaders,
+                              args.seconds, pid, root, out / "clients.json")
+        return batch(port, workload, cookies, payload, workers, workers if warm else args.count,
                      "warm" if warm else "measured", out / ("warmup.json" if warm else "batch.json"))
 
     warm = load(True)
@@ -231,13 +236,16 @@ def run(args, plan, result, meta, tmp):
                 check_file_bindings(port, token)
                 check_share(port, token)
                 check_pipeline(port, token)
+                count = check_transfer_boundaries(port, token)
+                verify_objects(sock, root, "unique", count)
                 with (result / f"gate-{label}.log").open("a") as stream:
+                    stream.write("six download sizes, four ranges, 416 and same-connection recovery passed\n")
                     stream.write("file owner isolation, logout, share download, slow static write, pipelined file list and close passed\n")
         for spec in plan:
             out = result / spec["id"]
             print(out.name, flush=True)
             out.mkdir()
-            if spec["case"] in ("unique", "slow_upload", "mixed", "duplicate"):
+            if spec["case"] in ("unique", "slow_upload", "mixed", "duplicate", "contention"):
                 objects = args.count + spec["workers"] if spec["case"] in ("unique", "slow_upload") else spec["workers"] + 1
                 if shutil.disk_usage(tmp).free < objects * spec["size"] + 256 * MIB:
                     raise RuntimeError("临时目录空间不足，缩小文件大小或批次，或切换 TMPDIR")
@@ -245,7 +253,8 @@ def run(args, plan, result, meta, tmp):
                             args.mode == "strace") as (pid, root):
                 row = trial(args, spec, pid, root, port, out, sock)
                 if not row["failed_requests"] and row["successful_requests"]:
-                    verify_objects(sock, root, spec["case"], args.count + spec["workers"])
+                    workload = "duplicate" if spec["case"] == "contention" else spec["case"]
+                    verify_objects(sock, root, workload, row.get("upload_count", args.count) + spec["workers"])
                 with (result / "runs.jsonl").open("a") as stream:
                     stream.write(json.dumps(row) + "\n")
                 if row["failed_requests"] or not row["successful_requests"]:

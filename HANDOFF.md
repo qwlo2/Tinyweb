@@ -1,5 +1,56 @@
 # Tinyweb 优化交接
 
+## 2026-12-20 文件池调度与资源复核
+
+基线为上轮未提交工作区快照，保存在本机 `benchmark/results/scheduling-20261220/before`。构建摘要 `2880ffce6c08` → `30b105768a46`。取消上传延期发布。存在分片锁等待者时，新到的下载与普通任务交替出队。线程和数据库配置不变。上传占多数时收益明确，下载占多数时 4+12 的下载 P99 增加约 0.25 ms。详见 [explain.md](explain.md) 末节。
+
+在仓库根目录执行以下命令复现。原始数据及快照受 Git 忽略。新环境先按 [A/B 说明](benchmark/AB_TESTING.md) 准备可信基线快照。
+
+```bash
+base=benchmark/results/scheduling-20261220/before
+TMPDIR=/var/tmp python3 benchmark/run_ab.py --baseline-dir "$base" --profile full --sizes 262144 --cases contention --workers 56 --downloaders 8 --rounds 4 --seconds 3 --warmup 1
+TMPDIR=/var/tmp python3 benchmark/run_ab.py --baseline-dir "$base" --profile full --sizes 262144 --cases contention --workers 4 --downloaders 12 --rounds 4 --seconds 3 --warmup 1
+TMPDIR=/var/tmp python3 benchmark/run_ab.py --baseline-dir "$base" --profile full --sizes 262144 --cases contention download --workers 12,16 --downloaders 4 --rounds 4 --seconds 3 --warmup 1
+TMPDIR=/var/tmp python3 benchmark/run_ab.py --baseline-dir "$base" --profile full --sizes 262144 --cases mixed duplicate unique download range --workers 16,32 --rounds 3 --count 768 --seconds 2 --warmup 1
+```
+
+未做云端和长稳测试。后续优先检查真实流量下下载尾延迟、持续写入时的 FD 和临时目录占用。短测未支持进一步增加调度规则。未提交或推送，后续默认额度停止线恢复为剩余 30%。
+
+## 2026-12-19 同哈希上传与下载争用
+
+本轮基于未提交工作区，保持 4/4/4 线程。下载排队且首次发布抢锁失败时上传让出文件线程一次。完整编译、12 项独立测试、隔离生命周期回归通过。专项与常规各 24 轮，结果见 explain.md 末节。重点关注高并发临时文件、FD 峰值及混合 P99，下次优先做长稳复核。未提交，后续额度恢复剩余 30% 停止。
+
+本机原始数据在 benchmark/results/contention-20261219/ 下的 targeted 和 20261219-200239-cjp1ydaa。复测命令在仓库根目录执行。
+
+```bash
+TMPDIR=/var/tmp PYTHONPATH=benchmark python3 -u benchmark/results/contention-20261219/stress.py current rerun 4 12+4 56+8 4+12
+TMPDIR=/var/tmp PYTHONPATH=benchmark python3 -u benchmark/results/contention-20261219/compare.py current --cases duplicate unique mixed download --workers 16 --rounds 3 --seconds 2 --warmup 1 --count 768
+```
+
+## 2026-12-19 上传分片目录
+
+保留已有工作区改动。启动时建立并统一同步 256 个一级目录，二级分片仍按需创建。新分片少一次目录同步和一次文件状态查询。未改变线程、连接、哈希锁设计及事务顺序。见 [explain.md](explain.md) 末节和[最终对照](benchmark/results/persist-20261219/20261219-195355-6y4546n8/report.md)。同哈希竞争、混合下载等待仍未解决。未提交推送。
+
+## 2026-12-19 文件列表查询优化
+
+保留原有未提交改动。基线构建输入摘要 `c5fc4a812467`，最终版 `e96f23a4c995`。本轮业务修改限于 Pool/sqlconnpool.h 和 src/upload.cpp，每条连接复用一条列表查询语句。benchmark/ab_load.py 补充列表顺序、大小、空结果和失效会话回归。资源配置未变。
+
+4、16、32 并发单行列表吞吐分别增加 10.61%、9.94%、12.26%。双满载下列表与首页均未出现吞吐回退。最终对照 100 轮无请求错误。没有合入提前会话校验，该候选在双满载下使首页吞吐下降约 56%。文件池轮流出队会拖慢上传，同哈希锁竞争仍在。未验证云端、长稳和大目录吞吐。详见 [explain.md](explain.md) 末节和[本地复现步骤](benchmark/results/fixed-queue-20261219/README.md)。未提交推送。
+
+## 2026-12-19 瓶颈定位
+
+只增加诊断记录，保留上轮未提交代码。工作区构建摘要 `c5fc4a812467`。61 轮有效隔离测试无请求错误。列表从 16 到 32 并发吞吐近乎不变，数据库任务排队 0.77 → 1.87 毫秒。16 并发混合下载在文件池排队 4.18 毫秒，执行 0.37 毫秒。全新上传的持久化同步占执行约 62%。同对象重复上传的哈希锁等待占执行约 68%。未插桩版本分散到 16 个已存在对象后吞吐为同对象的 2.21 倍，这是负载差异。
+
+详见 [explain.md](explain.md) 末节和[本机复现说明](benchmark/results/bottleneck-20261219/README.md)。未验证大目录、云端与长稳。未改服务配置、未提交推送。本次临时下限剩余 5%，后续恢复剩余 30%。
+
+## 2026-12-19 固定配置下的响应构建
+
+以 `7417de7` 为基准，工作区构建输入摘要为 `c5fc4a812467`。复用响应路径，分段写头，移动正文。首页、1 KiB 正文与 Range 响应的组件 CPU 时间分别下降 44.56%、34.20%、38.70%。线程和连接池配置不变。
+
+三组隔离 A/B 共 112 轮，0 个请求错误。两版 Release、12 项 FileRouter、生命周期及业务回归、组件校验和压测框架 20 项单测通过。业务吞吐未见稳定提升。列表三组吞吐中位数低 0.37% 至 1.96%，P99 偏高，重复上传 P99 也偏高，无法排除回退。详见 [explain.md](explain.md) 末节和[本地数据](benchmark/results/response-20261219/)。数据受 Git 忽略。
+
+因进一步收益有限停止，未跑云端或长稳，未提交推送。本轮临时额度下限为剩余 5%，后续恢复剩余 30%。
+
 ## 2026-12-19 防御性编程精简与复查
 
 保留此前未提交改动。本轮工作区摘要 `6f44133166e2`，三次隔离冒烟合计 60 轮，均无请求错误。最终版和 0fbf271 各接入 32 个短连接，首次 accept4 成功后两类设置文件状态的 fcntl 调用合计由 64 降至 0。此次未测吞吐收益。

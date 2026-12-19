@@ -5,7 +5,8 @@ import statistics
 from collections import defaultdict
 
 METRICS = ("qps", "latency_p50_ms", "latency_p95_ms", "latency_p99_ms", "transfer_mib_s",
-           "cpu_avg_percent", "cpu_ms_per_op", "rss_peak_mib", "client_cpu_percent")
+           "cpu_avg_percent", "cpu_ms_per_op", "rss_peak_mib", "client_cpu_percent",
+           "upload_qps", "download_qps", "upload_p99_ms", "download_p99_ms", "tmp_peak", "fd_peak")
 
 
 def aggregate(rows, repeats):
@@ -52,6 +53,9 @@ def report(result):
              f"基线 {meta['baseline']}，工作区输入摘要 {meta.get('B', '未生成')}。",
              f"本次记录 {len(rows)} 轮，计划 {meta['planned']} 轮。",
              "原始值见 runs.jsonl 和各轮目录。mixed 按完整事务计，其他场景按请求计。", ""]
+    if "contention" in meta.get("cases", []):
+        lines += [f"contention 的并发列仅计上传，另有 {meta['downloaders']} 个独立下载客户端。"
+                  "分项速率和 P99 分开比较，tmp_peak 和 fd_peak 是采样峰值。", ""]
     if meta["mode"] != "measure" or meta["profile"] == "smoke" or meta["rounds"] < 3:
         lines.append("仅作流程检查或诊断，不能据此判断性能变化。")
     if summary:

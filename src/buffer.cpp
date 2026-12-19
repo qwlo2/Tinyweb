@@ -77,9 +77,6 @@ void Buffer::Append(const char* str, size_t len){
     std::copy(str,str+len,BeginWrite());
      HasWritten(len);
 }
-void Buffer::Append(const std::string& str){
-    Append(str.data(), str.size());
-}
 void Buffer::Append(const void* data, size_t len){
     Append(static_cast<const char*>(data),len);
 }

@@ -10,7 +10,6 @@
 #include "upload.h"
 
 #include <asm-generic/errno.h>
-#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <functional>
@@ -232,7 +231,7 @@ void eventloop::hadleDownload(int fd, const std::shared_ptr<HttpConn> conn) {
             closeCurrent(fd, conn);
             break;
         }
-    });
+    }, UploadFile::HasPublishWaiters());
 }
 void eventloop::hadleShare(int fd, const std::shared_ptr<HttpConn> conn) {
     ThreadPool::init_Db()->AddTask([this, fd, conn] {

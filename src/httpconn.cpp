@@ -555,7 +555,7 @@ Upload HttpConn ::handle_upload_file(){
      //由于是ET下，因此要一直读到ReadyWrite或者缓冲区完
      Upload res;
     while (true) {
-     res=std::move( file.handle_upload_file(readBuff_));
+     res=file.handle_upload_file(readBuff_);
      if (res!=Upload::NeedRead) {
              return  res;
      }

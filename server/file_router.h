@@ -23,6 +23,7 @@ public:
     const std::filesystem::path& LogDir() const noexcept { return log_dir_; }
 
     // 无效哈希、存储键或文件名分别返回空字符串、空路径或空结果。
+    static bool SyncDirectory(const std::filesystem::path& directory);
     static std::string ObjectKey(std::string_view hash);
     std::filesystem::path ResolveObject(std::string_view key) const;
     std::optional<ObjectLocation> PrepareObject(std::string_view hash) const;

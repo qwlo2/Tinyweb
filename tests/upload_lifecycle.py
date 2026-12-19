@@ -32,12 +32,41 @@ def run(base_url, cookie, root, mysql_socket, database):
         finally:
             conn.close()
 
+    content_type = "multipart/form-data; boundary=TinywebRegressionBoundary"
+
+    def part(name, content):
+        return (f'--TinywebRegressionBoundary\r\nContent-Disposition: form-data; name="file"; filename="{name}"\r\n'
+                'Content-Type: application/octet-stream\r\n\r\n').encode() + content
+
     def upload(name, content):
-        body = (f'--TinywebRegressionBoundary\r\nContent-Disposition: form-data; name="file"; filename="{name}"\r\n'
-                'Content-Type: application/octet-stream\r\n\r\n').encode() + content + b"\r\n--TinywebRegressionBoundary--\r\n"
-        return request("/file", body, "multipart/form-data; boundary=TinywebRegressionBoundary")[0]
+        body = part(name, content) + b"\r\n--TinywebRegressionBoundary--\r\n"
+        return request("/file", body, content_type)[0]
 
     name = tag + ".bin"
+    # Keep the first writer open while a second request tries the same temporary path.
+    first = HTTPConnection(urlsplit(base_url).netloc, timeout=15)
+    try:
+        prefix = part(name, data * 256)
+        first.request("POST", "/file", body=prefix, headers={
+            "Cookie": cookie, "Content-Type": content_type, "Content-Length": str(len(prefix) + 4096)})
+        deadline = time.monotonic() + 5
+        while True:
+            temp = next((root / "data/tmp").glob("*_" + name), None)
+            if temp and temp.stat().st_size >= len(data):
+                break
+            assert time.monotonic() < deadline, "partial upload never started writing"
+            time.sleep(.01)
+        inode = temp.stat().st_ino
+        assert upload(name, b"competing writer") == 500
+        assert temp.stat().st_ino == inode and temp.read_bytes().startswith(data)
+    finally:
+        first.close()
+    deadline = time.monotonic() + 5
+    while temp.exists():
+        assert time.monotonic() < deadline, "aborted upload left a temporary file"
+        time.sleep(.01)
+    assert sql(f"SELECT COUNT(*) FROM `file` WHERE file_name='{name}'") == "0"
+    print("exclusive temporary ownership and interrupted upload cleanup passed")
     status = upload(name, data)
     assert status == 200, status
     duplicate = tag + "-duplicate.bin"
@@ -68,6 +97,23 @@ def run(base_url, cookie, root, mysql_socket, database):
         def delete(ident):
             return request("/file/delete", urlencode({"file_id": ident}).encode())[0]
         assert delete(file_id(duplicate)) == 200
+        # Concurrent publications must each link exactly once while readers make progress.
+        copies = [f"{tag}-copy-{i}.bin" for i in range(12)]
+        gate = Barrier(16, timeout=10)
+
+        def contend(index):
+            gate.wait()
+            if index < len(copies):
+                assert upload(copies[index], data) == 200
+            else:
+                assert request("/file/" + name) == (200, data)
+
+        with ThreadPoolExecutor(max_workers=16) as clients:
+            list(clients.map(contend, range(16)))
+        assert sql(f"SELECT ref_count FROM object WHERE content_hash='{digest}'") == "13"
+        assert not list((root / "data/tmp").glob("*_" + tag + "-copy-*"))
+        for copy in copies:
+            assert delete(file_id(copy)) == 200
         rejected = data + b"other content"
         assert upload(name, rejected) == 500
         failed_hash = hashlib.sha256(rejected).hexdigest()

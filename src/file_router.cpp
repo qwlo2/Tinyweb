@@ -1,7 +1,10 @@
 #include "file_router.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdlib>
+#include <fcntl.h>
+#include <unistd.h>
 #include <stdexcept>
 #include <system_error>
 #include <utility>
@@ -54,6 +57,39 @@ FileRouter::FileRouter() {
     log_dir_ = root_ / "log";
     fs::create_directories(temp_dir_);
     fs::create_directories(object_dir_);
+
+    // 一次性持久化一级分片，上传时只需按需创建二级目录。
+    constexpr std::string_view hex = "0123456789abcdef";
+    for (char high : hex) {
+        for (char low : hex) {
+            fs::create_directory(object_dir_ / std::string{high, low});
+        }
+    }
+    if (!SyncDirectory(object_dir_)) {
+        throw fs::filesystem_error("cannot sync object directory", object_dir_,
+                                   std::error_code(errno, std::generic_category()));
+    }
+}
+
+bool FileRouter::SyncDirectory(const std::filesystem::path& directory) {
+    const int dir_fd = ::open(
+        directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir_fd == -1) {
+        return false;
+    }
+
+    int sync_result;
+    do {
+        sync_result = ::fsync(dir_fd);
+    } while (sync_result == -1 && errno == EINTR);
+    const int sync_errno = errno;
+
+    const int close_result = ::close(dir_fd);
+    if (sync_result == -1) {
+        errno = sync_errno;
+        return false;
+    }
+    return close_result == 0;
 }
 
 std::string FileRouter::ObjectKey(std::string_view hash) {

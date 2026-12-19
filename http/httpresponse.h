@@ -3,6 +3,7 @@
 #include "staticfilecache.h"
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 enum class responseResult{
         BadRequest,//400
@@ -29,7 +30,7 @@ public:
     HttpResponse();
     ~HttpResponse();
 
-    void Init(const std::string& srcDir, std::string& path, bool isKeepAlive = false, int code = -1);
+    void Init(std::string_view srcDir, const std::string& path, bool isKeepAlive = false, int code = -1);
     void MakeResponse(Buffer& buff,responseResult sta);
     void UnmapFile();
     char* getFile();
@@ -38,27 +39,25 @@ public:
     int Code() const { return code_; }
      
 
-    void set_filed(const std::string& name,const std::string& filed);
-    void set_filed(const char*& name,const char*& filed);
+    void set_filed(std::string name, std::string value);
     std::string get_filed(const std::string& name);
 private:
-    void AddStateLine_(Buffer &buff,responseResult& sta);
-    void AddHeader_(Buffer &buff,responseResult& sta);
-    void AddContent_(Buffer &buff,responseResult& sta);
+    void AddHeader_(Buffer& buff, responseResult sta);
+    void AddContent_(Buffer& buff, responseResult sta);
 
-    void ErrorHtml_();
-    std::string GetFileType_();
+    void LoadFile_();
+    std::string_view GetFileType_() const;
 
     int code_;//状态码，响应行：协议+状态码+原因
     bool isKeepAlive_;
  
-    std::string path_;//code_对应的html
-    std::string srcDir_;
+    std::string fullPath_;
+    size_t rootLength_;
     
     std::shared_ptr<const MappedFile> file_;
 
     std::unordered_map<std::string,std::string> fileds;
-    static const std::unordered_map<std::string, std::string> SUFFIX_TYPE;
+    static const std::unordered_map<std::string_view, std::string_view> SUFFIX_TYPE;
     static const std::unordered_map<int, std::string> CODE_STATUS;
     static const std::unordered_map<int, std::string> CODE_PATH;
 };

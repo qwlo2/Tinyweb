@@ -4,8 +4,17 @@
 #include <cassert>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
-const std::unordered_map<std::string, std::string> HttpResponse::SUFFIX_TYPE = {
+namespace {
+void AppendHeader(Buffer& buff, std::string_view prefix, std::string_view value) {
+    buff.Append(prefix);
+    buff.Append(value);
+    buff.Append("\r\n");
+}
+}
+
+const std::unordered_map<std::string_view, std::string_view> HttpResponse::SUFFIX_TYPE = {
     { ".html",  "text/html" },
     { ".xml",   "text/xml" },
     { ".xhtml", "application/xhtml+xml" },
@@ -54,27 +63,23 @@ const std::unordered_map<int,std::string> HttpResponse::CODE_PATH{
          {416,"/416.html"}
 };
 HttpResponse::HttpResponse()
-    : code_(-1), isKeepAlive_(false), file_(nullptr) {
-    path_.clear();
-    srcDir_.clear();
-}
+    : code_(-1), isKeepAlive_(false), rootLength_(0) {}
 
 HttpResponse::~HttpResponse() = default;
 
-void HttpResponse::Init(const std::string& srcDir,std::string& path,
+void HttpResponse::Init(std::string_view srcDir, const std::string& path,
                         bool isKeepAlive, int code) {
-    assert(srcDir != "");
+    assert(!srcDir.empty());
     UnmapFile();
     isKeepAlive_ = isKeepAlive;
     code_ = code;
-    srcDir_ = srcDir;
-    path_ = path;
+    rootLength_ = srcDir.size();
+    fullPath_.reserve(srcDir.size() + path.size());
+    fullPath_ = srcDir;
+    fullPath_ += path;
 }
-void HttpResponse::set_filed(const std::string& name,const std::string& filed){
-     fileds.emplace(name,filed);
-}
-void HttpResponse::set_filed(const char*& name,const char*&filed){
-    fileds.emplace(name,filed);
+void HttpResponse::set_filed(std::string name, std::string value) {
+    fileds.emplace(std::move(name), std::move(value));
 }
  std::string HttpResponse::get_filed(const std::string& name){
     const auto it = fileds.find(name);
@@ -96,123 +101,89 @@ size_t HttpResponse::getFileLen() const {
 }
 
 void HttpResponse::MakeResponse(Buffer& buff,responseResult sta) {
-    if (sta == responseResult::Download || sta == responseResult::Json) {
-        AddStateLine_(buff, sta);
-        AddHeader_(buff, sta);
-        AddContent_(buff, sta);
-
-        fileds.clear();
-        return;
+    if (sta != responseResult::Download && sta != responseResult::Json) {
+        LoadFile_();
     }
+    AddHeader_(buff, sta);
+    AddContent_(buff, sta);
+    fileds.clear();
+}
 
+void HttpResponse::LoadFile_() {
     StaticFileCache& cache = StaticFileCache::Instance();
-
     if (code_ < 400) {
-        StaticFileLookup result = cache.Get(srcDir_ + path_);
+        auto result = cache.Get(fullPath_);
         if (result) {
             file_ = std::move(result.file);
             code_ = 200;
-        } else {
-            code_ = result.status == StaticFileStatus::Forbidden ? 403
-                : result.status == StaticFileStatus::NotFound ? 404
-                : 500;
-            ErrorHtml_();
+            return;
         }
-    } else {
-        ErrorHtml_();
+        code_ = result.status == StaticFileStatus::Forbidden ? 403
+            : result.status == StaticFileStatus::NotFound ? 404 : 500;
     }
-
-    if (!file_) {
-        StaticFileLookup result = cache.Get(srcDir_ + path_);
-        if (result) {
-            file_ = std::move(result.file);
-        }
+    if (auto it = CODE_PATH.find(code_); it != CODE_PATH.end()) {
+        fullPath_.resize(rootLength_);
+        fullPath_ += it->second;
     }
-
-    AddStateLine_(buff,sta);
-    AddHeader_(buff,sta);
-    AddContent_(buff,sta);
-    fileds={};
+    file_ = cache.Get(fullPath_).file;
 }
 
-void HttpResponse::ErrorHtml_() {
-    auto it = CODE_PATH.find(code_);
-    if (it != CODE_PATH.end()) {
-        path_ = it->second;
-    }
-}
-
-void HttpResponse::AddStateLine_(Buffer &buff,responseResult& sta){
-    const auto& statu_ = CODE_STATUS.at(code_);
-    buff.Append("HTTP/1.1 " +std::to_string(code_)+" "+statu_+"\r\n");
-}
-void HttpResponse::AddHeader_(Buffer &buff,responseResult& sta){
-    buff.Append("Connection:");
-    if(isKeepAlive_){        
-        buff.Append("keep-alive\r\n");
-        buff.Append("Keep-alive:max=6,timeout=120\r\n");
-    }
-    else {
-       buff.Append("close\r\n");
-    }
-    if (sta==responseResult::Auth||sta==responseResult::ShareLogin) {
-    //path决定浏览器访问哪些 URL 路径时，应该携带这个 Cookie。
-    //HttpOnly代表浏览器可以保存它、发送它，但是网页里的 JavaScript 不能直接读取它。
-    //Secure表示这个 Cookie 只通过 HTTPS 请求发送。
-    //SameSite 主要限制：从其他网站发起的请求，浏览器要不要携带你的 Cookie。
-       buff.Append("Set-Cookie:session="+fileds["cookie"]+"; Path=/; HttpOnly;  SameSite=Lax\r\n");
+void HttpResponse::AddHeader_(Buffer& buff, responseResult sta) {
+    buff.Append("HTTP/1.1 ");
+    buff.Append(std::to_string(code_));
+    buff.Append(" ");
+    buff.Append(CODE_STATUS.at(code_));
+    buff.Append(isKeepAlive_
+        ? "\r\nConnection:keep-alive\r\nKeep-alive:max=6,timeout=120\r\n"
+        : "\r\nConnection:close\r\n");
+    if (sta == responseResult::Auth || sta == responseResult::ShareLogin) {
+        buff.Append("Set-Cookie:session=");
+        buff.Append(fileds["cookie"]);
+        buff.Append("; Path=/; HttpOnly;  SameSite=Lax\r\n");
     }
     if (auto it = fileds.find("clear_session"); it != fileds.end() && it->second == "true") {
-       buff.Append("Set-Cookie: session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax\r\n");
+        buff.Append("Set-Cookie: session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax\r\n");
     }
     if (sta == responseResult::Download) {
-      buff.Append("Content-Type: application/octet-stream\r\n");
+        buff.Append("Content-Type: application/octet-stream\r\n");
+        AppendHeader(buff, "Accept-Ranges:", fileds["Accept-Ranges"]);
     } else if (sta == responseResult::Json) {
-      buff.Append("Content-Type: application/json; charset=utf-8\r\n");
+        buff.Append("Content-Type: application/json; charset=utf-8\r\n");
     } else {
-      buff.Append("Content-Type: " + GetFileType_() + "\r\n");
+        AppendHeader(buff, "Content-Type: ", GetFileType_());
     }
-    if (sta==responseResult::ShareCreate) {
-         //https，由于我没有ssl/tls，因此暂时不管，Path=/file指挥在上传下载时发送cookie，因此设计为所有都会发，只有需要的才处理
-        // buff.Append("Set-Cookie:share_token="+fileds["share_token"]+"; Path=/; HttpOnly; SameSite=Lax\r\n");
-         buff.Append("Share-Token: " + fileds["share_token"] + "\r\n");
+    if (sta == responseResult::ShareCreate) {
+        AppendHeader(buff, "Share-Token: ", fileds["share_token"]);
+        const auto& code = fileds["code"];
+        if (!code.empty()) {
+            AppendHeader(buff, "Code: ", code);
+        }
+    }
+    if ((sta == responseResult::Download && code_ == 206) || sta == responseResult::RangeError) {
+        AppendHeader(buff, "Content-Range:", fileds["Content-Range"]);
+    }
+}
 
-         if (!fileds["code"].empty()) {
-           buff.Append("Code: " + fileds["code"] + "\r\n");
-         }
-        }
-}
-void HttpResponse::AddContent_(Buffer &buff,responseResult& sta){//获取file.size
-    //这里还写入Content，因此要返回
-    //file取决于是否有对应的html文件，因此这里的顺序暂定
-    //下载时是先把响应报文发完，在发文件，html的位置暂定
-    if (sta==responseResult::Download) {
-        buff.Append( "Accept-Ranges:"+fileds[ "Accept-Ranges"]+"\r\n");
-        if (code_ == 206) {
-               buff.Append( "Content-Range:"+fileds[ "Content-Range"]+"\r\n");
-        }
-        buff.Append( "Content-Length: "+fileds[ "Content-Length: "]+"\r\n");
-        buff.Append("Content-Disposition: attachment; filename=\"" +
-                    fileds["filename"] + "\"\r\n\r\n");
-        return;
-    }
-    if (sta == responseResult::Json) {
-        const std::string& body = fileds["body"];
-        buff.Append("Content-Length: " + std::to_string(body.size()) +
-                    "\r\n\r\n");
+void HttpResponse::AddContent_(Buffer& buff, responseResult sta) {
+    if (sta == responseResult::Download) {
+        AppendHeader(buff, "Content-Length: ", fileds["Content-Length: "]);
+        buff.Append("Content-Disposition: attachment; filename=\"");
+        buff.Append(fileds["filename"]);
+        buff.Append("\"\r\n\r\n");
+    } else if (sta == responseResult::Json) {
+        const auto& body = fileds["body"];
+        AppendHeader(buff, "Content-Length: ", std::to_string(body.size()));
+        buff.Append("\r\n");
         buff.Append(body);
-        return;
+    } else if (file_) {
+        LOG_DEBUG("File Name:%s", fullPath_.c_str());
+        AppendHeader(buff, "Content-Length:", std::to_string(file_->Size()));
+        buff.Append("\r\n");
+    } else {
+        ErrorContent(buff, "File NotFound");
     }
-    if (sta==responseResult::RangeError) {
-          buff.Append( "Content-Range:"+fileds[ "Content-Range"]+"\r\n");
-    }
-     if(!file_){
-        ErrorContent(buff,"File NotFound");
-        return;
-     }
-     LOG_DEBUG("File Name:%s",(srcDir_+path_).data());
-     buff.Append("Content-Length:"+std::to_string(file_->Size())+"\r\n\r\n");
 }
+
 void HttpResponse::ErrorContent(Buffer& buff, std::string message){
     std::string body;
     const auto& statu_ = CODE_STATUS.at(code_);
@@ -221,15 +192,15 @@ void HttpResponse::ErrorContent(Buffer& buff, std::string message){
     body+=std::to_string(code_)+":"+statu_+"\n";
     body+="<p>"+message+"</p>";
     body+="<hr><em>Tinywebserver</em></body><html>";
-    buff.Append("Content-Length: "+std::to_string(body.size())+"\r\n\r\n");
+    AppendHeader(buff, "Content-Length: ", std::to_string(body.size()));
+    buff.Append("\r\n");
     buff.Append(body);
 }
-std::string HttpResponse::GetFileType_(){
-    size_t indx=path_.find_last_of(".");//成功返回.下标，失败npos
-    if(indx==std::string::npos){
-        return  "text/plain";//纯文本
+std::string_view HttpResponse::GetFileType_() const {
+    const auto dot = fullPath_.rfind('.');
+    if (dot != std::string::npos && dot >= rootLength_) {
+        const auto it = SUFFIX_TYPE.find(std::string_view(fullPath_).substr(dot));
+        if (it != SUFFIX_TYPE.end()) return it->second;
     }
-    std::string sub=path_.substr(indx);
-    const auto it = SUFFIX_TYPE.find(sub);
-    return it == SUFFIX_TYPE.end() ? "text/plain" : it->second;
+    return "text/plain";
 }

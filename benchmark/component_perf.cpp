@@ -1,6 +1,7 @@
-// Local CPU/heap benchmark for the request and object-key paths. No network I/O.
+// Local CPU/heap benchmark for requests, responses and object keys. No network I/O.
 #include "file_router.h"
 #include "httprequest.h"
+#include "httpresponse.h"
 
 #include <algorithm>
 #include <array>
@@ -144,6 +145,59 @@ void Measure(const char* name, Operation operation, unsigned batches, unsigned b
 
 int main(int argc, char** argv) {
     Verify();
+    HttpResponse response;
+    Buffer output;
+    std::string homepagePath = "/index.html", emptyPath;
+    const auto homepage = [&](unsigned) {
+        output.RetrieveAll();
+        response.Init(BENCH_RESOURCES, homepagePath, true, 200);
+        response.MakeResponse(output, responseResult::Complete);
+        return output.ReadableBytes();
+    };
+    const auto json = [&](unsigned) {
+        output.RetrieveAll();
+        response.Init(BENCH_RESOURCES, emptyPath, false, 200);
+        response.set_filed("body", std::string(1024, 'x'));
+        response.MakeResponse(output, responseResult::Json);
+        return output.ReadableBytes();
+    };
+    const auto range = [&](unsigned) {
+        output.RetrieveAll();
+        response.Init(BENCH_RESOURCES, emptyPath, true, 206);
+        response.set_filed("filename", "seed.bin");
+        response.set_filed("Accept-Ranges", "bytes");
+        response.set_filed("Content-Range", "bytes 131072-262143/262144");
+        response.set_filed("Content-Length: ", "131072");
+        response.MakeResponse(output, responseResult::Download);
+        return output.ReadableBytes();
+    };
+    homepage(0);
+    Check(response.getFileLen() > 0 && output.RetrieveAllToStr() ==
+          "HTTP/1.1 200 OK\r\nConnection:keep-alive\r\nKeep-alive:max=6,timeout=120\r\n"
+          "Content-Type: text/html\r\nContent-Length:" + std::to_string(response.getFileLen()) + "\r\n\r\n",
+          "static response");
+    json(0);
+    Check(response.getFileLen() == 0 && output.RetrieveAllToStr() ==
+          "HTTP/1.1 200 OK\r\nConnection:close\r\nContent-Type: application/json; charset=utf-8\r\n"
+          "Content-Length: 1024\r\n\r\n" + std::string(1024, 'x'), "body response");
+    range(0);
+    Check(output.RetrieveAllToStr() ==
+          "HTTP/1.1 206 Partial Content\r\nConnection:keep-alive\r\nKeep-alive:max=6,timeout=120\r\n"
+          "Content-Type: application/octet-stream\r\nAccept-Ranges:bytes\r\n"
+          "Content-Range:bytes 131072-262143/262144\r\nContent-Length: 131072\r\n"
+          "Content-Disposition: attachment; filename=\"seed.bin\"\r\n\r\n", "range response");
+    std::string missing = "/missing/file.css";
+    response.Init(BENCH_RESOURCES, missing, false, 200);
+    response.MakeResponse(output, responseResult::Complete);
+    Check(response.getFileLen() > 0 && output.RetrieveAllToStr() ==
+          "HTTP/1.1 404 Not Found\r\nConnection:close\r\nContent-Type: text/html\r\nContent-Length:" +
+          std::to_string(response.getFileLen()) + "\r\n\r\n", "missing static file");
+    response.Init(BENCH_RESOURCES, emptyPath, false, 416);
+    response.set_filed("Content-Range", "bytes */262144");
+    response.MakeResponse(output, responseResult::RangeError);
+    Check(output.RetrieveAllToStr().starts_with(
+          "HTTP/1.1 416 Range Not Satisfiable\r\nConnection:close\r\nContent-Type: text/html\r\n"
+          "Content-Range:bytes */262144\r\nContent-Length:"), "invalid range");
     std::array<std::string, 256> identifiers;
     constexpr std::string_view hex = "0123456789abcdef";
     for (unsigned i = 0; i < identifiers.size(); ++i) {
@@ -179,6 +233,9 @@ int main(int argc, char** argv) {
     Measure("list_cookie", run(kList), 1024, 512);
     Measure("download_range", run(kRange), 1024, 512);
     Measure("browser_headers", run(kBrowser), 1024, 512);
+    Measure("response_home", homepage, 1024, 512);
+    Measure("response_body_1k", json, 1024, 512);
+    Measure("response_range", range, 1024, 512);
 
     Measure("object_key", [&](unsigned i) {
         const auto key = FileRouter::ObjectKey(identifiers[i % identifiers.size()]);

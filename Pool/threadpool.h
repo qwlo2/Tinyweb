@@ -16,7 +16,8 @@ class ThreadPool{
      struct Pool{
         std::mutex mutex_;
         std::condition_variable cv;
-        std::queue<std::function<void()>>  tasks;
+        std::queue<std::function<void()>> tasks, priorityTasks;
+        bool nextPriority = true;
          std::atomic<bool> Isclose{false};
       };
       std::shared_ptr<Pool>  pool_;
@@ -32,13 +33,18 @@ class ThreadPool{
                          {
                              std::unique_lock<std::mutex> lock(pool->mutex_);
                              pool->cv.wait(lock, [pool]() {
-                                 return !pool->tasks.empty() || pool->Isclose;
+                                 return !pool->tasks.empty() || !pool->priorityTasks.empty() || pool->Isclose;
                              });
                              if (pool->Isclose) {
                                  break;
                              }
-                             task = std::move(pool->tasks.front());
-                             pool->tasks.pop();
+                             // 两队都有任务时交替取出，避免连续下载饿死上传。
+                             const bool priority = pool->tasks.empty() ||
+                                 (pool->nextPriority && !pool->priorityTasks.empty());
+                             auto& queue = priority ? pool->priorityTasks : pool->tasks;
+                             pool->nextPriority = !priority;
+                             task = std::move(queue.front());
+                             queue.pop();
                          }
                          task();
                      }
@@ -70,13 +76,14 @@ ThreadPool(ThreadPool&&) = default;
 
 //底层接口
  template<class F>
-    void AddTask(F&& task) {
+    void AddTask(F&& task, bool priority = false) {
         {
             std::lock_guard<std::mutex> locker(pool_->mutex_);
             if (pool_->Isclose) {
               return;
             }
-            pool_->tasks.emplace(std::forward<F>(task));
+            auto& queue = priority ? pool_->priorityTasks : pool_->tasks;
+            queue.emplace(std::forward<F>(task));
         }
         pool_->cv.notify_one();
     }
@@ -88,6 +95,7 @@ ThreadPool(ThreadPool&&) = default;
                 std::lock_guard<std::mutex> locker(pool_->mutex_);
                  pool_->Isclose=true;
                   pool_->tasks={};
+                  pool_->priorityTasks={};
             }
           pool_->cv.notify_all();
           for(auto& it:threads){

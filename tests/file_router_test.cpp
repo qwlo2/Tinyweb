@@ -91,6 +91,14 @@ void TestStorageKeys(const FileRouter& router) {
 }
 
 void TestShardCreation(const FileRouter& router) {
+    constexpr std::string_view hex = "0123456789abcdef";
+    for (char high : hex) {
+        for (char low : hex) {
+            const auto prefix = router.ObjectDir() / std::string{high, low};
+            Expect(fs::is_directory(prefix) && fs::is_empty(prefix),
+                   "first-level shard missing or leaf created eagerly");
+        }
+    }
     std::array<std::optional<FileRouter::ObjectLocation>, 8> results;
     {
         std::vector<std::jthread> writers;
@@ -98,9 +106,12 @@ void TestShardCreation(const FileRouter& router) {
             writers.emplace_back([&router, &result] { result = router.PrepareObject(kHash); });
         }
     }
+    int created = 0;
     for (const auto& result : results) {
         Expect(result && result->path == router.Root() / kKey, "concurrent creation failed");
+        created += result->created_shards;
     }
+    Expect(created == 1, "only the leaf creator should sync its parent");
     fs::remove_all(router.ObjectDir());
     std::ofstream(router.ObjectDir()) << "fixture";
     Expect(router.ResolveObject(kKey) == router.Root() / kKey, "lookup consulted the filesystem");
