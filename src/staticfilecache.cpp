@@ -232,13 +232,10 @@ bool StaticFileCache::EvictLeastRecentlyUsedFile_(
         return false;
     }
 
-    auto entry = cachedFiles_.find(fileToEvict);
-    if (entry == cachedFiles_.end()) {
-        return false;
-    }
-    cachedBytes_ -= entry->second.size;
-    evictedFile = std::move(entry->second.file);
-    cachedFiles_.erase(entry);
+    // 访问链表和索引在同一把独占锁下维护，链表中的键一定在索引中。
+    auto entry = cachedFiles_.extract(fileToEvict);
+    cachedBytes_ -= entry.mapped().size;
+    evictedFile = std::move(entry.mapped().file);
     return true;
 }
 

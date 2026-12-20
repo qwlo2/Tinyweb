@@ -1,5 +1,18 @@
 # Tinyweb 优化交接
 
+## 2026-12-20 小文件下载
+
+保留原有 17 个未提交文件的修改。改动前工作区快照 `d1f6528fe9d5`，下载头发送改动后 `1178ed302f3c`。保持原线程数、数据库连接数与文件持久化。新增小文件下载压测支持，详见 [explain.md](explain.md) 和 [A/B 说明](benchmark/AB_TESTING.md)。本机私有快照与报告由 Git 忽略。以下命令在本轮结束时的工作区执行。
+
+```bash
+base=benchmark/results/perf-20261220-1140/before
+TMPDIR=/var/tmp python3 benchmark/run_ab.py --profile full --baseline-dir "$base" --cases download --sizes 1,4096 --workers 1,16 --rounds 3 --seconds 2 --warmup 1
+TMPDIR=/var/tmp python3 benchmark/run_ab.py --profile full --baseline-dir "$base" --cases download range mixed contention --workers 16 --sizes 262144 --rounds 4 --seconds 3 --warmup 1 --count 768
+TMPDIR=/var/tmp python3 benchmark/run_ab.py --profile full --baseline-dir "$base" --cases contention slow --workers 16 --downloaders 4 --sizes 262144 --rounds 4 --seconds 4 --warmup 1 --count 64
+```
+
+首轮用 `a091a31` 对比的是优化前工作区，不能用最终工作区替代。额外的 TCP 分段诊断保存在本机 [measure.py](benchmark/results/perf-20261220-1140/measure.py)，使用同目录的 before 和 candidate 两个副本。下载优化的结论限于本机隔离长连接。此前记录的描述符复用窗口和 LT 模式短写问题仍在，下载优化未改变连接生命周期。
+
 ## 2026-12-20 文件池调度与资源复核
 
 基线为上轮未提交工作区快照，保存在本机 `benchmark/results/scheduling-20261220/before`。构建摘要 `2880ffce6c08` → `30b105768a46`。取消上传延期发布。存在分片锁等待者时，新到的下载与普通任务交替出队。线程和数据库配置不变。上传占多数时收益明确，下载占多数时 4+12 的下载 P99 增加约 0.25 ms。详见 [explain.md](explain.md) 末节。

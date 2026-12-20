@@ -37,7 +37,7 @@ struct StaticFileLookup {
     StaticFileStatus status{StaticFileStatus::NotFound};
 
     explicit operator bool() const noexcept {
-        return status == StaticFileStatus::Ok && file != nullptr;
+        return status == StaticFileStatus::Ok;
     }
 };
 

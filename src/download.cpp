@@ -55,16 +55,16 @@ void Download::set_request(std::string name, std::optional<std::string> range) {
 size_t& Download::get_userid(){
    return user_id;
 }
-DownloadResult   Download::openfile(){
+Download::OpenResult Download::openfile(){
     auto conn = SqlConnPool::Instance()->Acquire();
     if (!conn) {
-        return DownloadResult::Error;
+        return OpenResult::Error;
     }
     auto* stmt = conn->prepare(conn->download,
         "SELECT o.file_size,o.storage_path FROM `file` f "
         "JOIN object o ON o.object_id=f.object_id WHERE f.user_id=? AND f.file_name=?");
     if (!stmt) {
-        return DownloadResult::Error;
+        return OpenResult::Error;
     }
 
     std::uint64_t uid = user_id;
@@ -91,47 +91,47 @@ DownloadResult   Download::openfile(){
     if (mysql_stmt_bind_param(stmt, params) != 0 ||
         mysql_stmt_bind_result(stmt, result) != 0 ||
         mysql_stmt_execute(stmt) != 0) {
-        return DownloadResult::Error;
+        return OpenResult::Error;
     }
     const int fetched = mysql_stmt_fetch(stmt);
     if (mysql_stmt_free_result(stmt) != 0 || fetched != 0 ||
         storage_key_length > storage_key.size()) {
-        return DownloadResult::Error;
+        return OpenResult::Error;
     }
     conn.reset();
      const auto file_path = FileRouter::Instance().ResolveObject(
          std::string_view(storage_key.data(), storage_key_length));
      if (file_path.empty()) {
-         return DownloadResult::Error;
+         return OpenResult::Error;
      }
     file_size = file_size_db;
     remaining = file_size;
     if (range_header) {
         std::string_view range = *range_header;
         if (file_size == 0 || range.size() < 6 || strncasecmp(range.data(), "bytes=", 6) != 0) {
-            return DownloadResult::RangeError;
+            return OpenResult::RangeError;
         }
         range.remove_prefix(6);
         const auto dash = range.find('-');
         if (dash == std::string_view::npos) {
-            return DownloadResult::RangeError;
+            return OpenResult::RangeError;
         }
         const auto end = range.substr(dash + 1);
         range_end = file_size - 1;
         if (dash == 0) {
             size_t suffix;
             if (!ParseRangeNumber(end, suffix) || suffix == 0) {
-                return DownloadResult::RangeError;
+                return OpenResult::RangeError;
             }
             offset = file_size - std::min(suffix, file_size);
         } else {
             if (!ParseRangeNumber(range.substr(0, dash), offset) ||
                 (!end.empty() && !ParseRangeNumber(end, range_end))) {
-                return DownloadResult::RangeError;
+                return OpenResult::RangeError;
             }
             range_end = std::min(range_end, file_size - 1);
             if (offset > range_end) {
-                return DownloadResult::RangeError;
+                return OpenResult::RangeError;
             }
         }
         range_start = offset;
@@ -139,9 +139,9 @@ DownloadResult   Download::openfile(){
     }
         fileFd=::open(file_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
         if (fileFd<0 ) {
-           return DownloadResult::Error;
+           return OpenResult::Error;
         }
-         return DownloadResult::Finished;
+         return OpenResult::Ready;
 //  mysql_stmt_prepare()
 //         ↓
 // mysql_stmt_bind_param()   // 绑定输入参数

@@ -116,9 +116,6 @@ std::string MakeSharesJson(const std::vector<ShareListItem>& shares) {
 }
 
 std::optional<std::uint64_t> ParseFileId(std::string_view value) {
-    if (value.empty()) {
-        return std::nullopt;
-    }
     std::uint64_t file_id = 0;
     const auto [end, error] =
         std::from_chars(value.data(), value.data() + value.size(), file_id);
@@ -134,9 +131,7 @@ std::optional<std::uint64_t> ParseFileId(std::string_view value) {
  const char* HttpConn::srcDir;
  std::atomic<int> HttpConn::userCount;
 HttpConn::HttpConn(){
-     fd_=-1;
      addr_={0};
-     isClose_=true;
       keepAlive_=false;
       iovCnt_=0;
       
@@ -150,12 +145,11 @@ HttpConn::~HttpConn(){
 void HttpConn::init(int sockFd, const sockaddr_in& addr){
     assert(sockFd >= 0);
     //userCount++;
-       fd_=sockFd;
+       fd_.store(sockFd, std::memory_order_relaxed);
        addr_=addr;
        //释放扩展的缓冲区大小
        readBuff_={};
        writeBuff_={};
-       //response_.UnmapFile();
        request_.Init();
        keepAlive_=false;
        iovCnt_=0;
@@ -165,35 +159,28 @@ void HttpConn::init(int sockFd, const sockaddr_in& addr){
         d_file.init();
 
        std::memset(iov_,0,sizeof(iov_));
-       isClose_=false;
-       LOG_INFO("Client[%d](%s:%d) initialized,usercout:%d",fd_,GetIP(),addr_.sin_port,(int)userCount);
+       LOG_INFO("Client[%d](%s:%d) initialized,usercout:%d",sockFd,GetIP(),addr_.sin_port,(int)userCount);
 }
 
 
-void HttpConn::Close(bool reuse){
-
-        if(isClose_){
-            return;
-        }
-        response_.UnmapFile();
-        if (reuse) {
-            file.init();
-            d_file.init();
-        }
-        isClose_=true;
-        userCount--;
-       // oldFd=fd_;
-       
-    if(fd_>=0){
-        ::close(fd_);
-         fd_=-1;
-        LOG_INFO("Client[%d] quit!",fd_);
-        LOG_INFO("Client[%d](%s:%d) quit, UserCount:%d", fd_, GetIP(), GetPort(), (int)userCount);
+void HttpConn::Close(bool reuse) {
+    const int fd = fd_.exchange(-1, std::memory_order_relaxed);
+    if (fd < 0) {
+        return;
     }
+    // 仍有工作线程持有连接时，由最后一个持有者释放映射和文件。
+    if (reuse) {
+        response_.UnmapFile();
+        file.init();
+        d_file.init();
+    }
+    --userCount;
+    ::close(fd);
+    LOG_INFO("Client[%d](%s:%d) quit, UserCount:%d", fd, GetIP(), GetPort(), (int)userCount);
 }
 
 int HttpConn::GetFd() const{
-    return fd_;
+    return fd_.load(std::memory_order_relaxed);
 }
 
 int HttpConn::GetPort() const{
@@ -246,9 +233,8 @@ ProcessResult HttpConn::process(){
 
 
     switch (request_.route()) {
-        case  RouteType::NeedAuth:
-                    sta =actual_ProcessResult::NeedAuth;
-                 return   ProcessResult::NeedAuth;
+        case RouteType::NeedAuth:
+            return ProcessResult::NeedAuth;
 
         case RouteType::Upload:
           if (!versityToken(file.get_user_id())) {
@@ -257,7 +243,6 @@ ProcessResult HttpConn::process(){
           }
           request_.para_up_File(file);
           file.inited = true;
-          sta =actual_ProcessResult::Upload;
           return   ProcessResult::Upload;
     
         case RouteType::Download:
@@ -305,25 +290,21 @@ ProcessResult HttpConn::process(){
             break;
         }
         case RouteType::FileList:
+            sta = actual_ProcessResult::FileList;
+            return ProcessResult::CloudData;
         case RouteType::FileDelete:
+            sta = actual_ProcessResult::FileDelete;
+            return ProcessResult::CloudData;
         case RouteType::ShareList:
+            sta = actual_ProcessResult::ShareList;
+            return ProcessResult::CloudData;
         case RouteType::Logout:
+            sta = actual_ProcessResult::Logout;
+            return ProcessResult::CloudData;
         case RouteType::ShareCancel:
-            if (request_.route() == RouteType::FileList) {
-                sta = actual_ProcessResult::FileList;
-            } else if (request_.route() == RouteType::FileDelete) {
-                sta = actual_ProcessResult::FileDelete;
-            } else if (request_.route() == RouteType::ShareList) {
-                sta = actual_ProcessResult::ShareList;
-            } else if (request_.route() == RouteType::Logout) {
-                sta = actual_ProcessResult::Logout;
-            } else {
-                sta = actual_ProcessResult::ShareCancel;
-            }
+            sta = actual_ProcessResult::ShareCancel;
             return ProcessResult::CloudData;
         case RouteType::Normal:
-           // 普通静态资源,sta并未在init中重置
-            sta={};
             break;
      }
       //太长以，格式错误，普通get/body直接做响应报文然后写
@@ -371,8 +352,6 @@ ProcessResult HttpConn::process(){
         case responseResult::ShareLogin:
            path="/share_login.html";
             break;
-        case responseResult::ShareDownload:
-            break;
         case responseResult::Json:
             break;
        case responseResult::PayloadTooLarge:
@@ -389,9 +368,6 @@ ProcessResult HttpConn::process(){
        case responseResult::BadRequest:
            code=400;
            readBuff_.RetrieveAll();
-           break;
-        case responseResult::NotFound:
-           code=404;
            break;
         case responseResult::Unauthorized:
         //上传时好像要清理，下载时不要
@@ -444,18 +420,14 @@ void HttpConn::makeResponse(responseResult  sta){
      iov_[0].iov_base=const_cast<char*>(writeBuff_.Peek());
      iov_[0].iov_len=writeBuff_.ReadableBytes();
      iovCnt_=1;
-     if(response_.getFile()&&response_.getFileLen()>0){
-          iov_[1].iov_base=response_.getFile();
-          iov_[1].iov_len=response_.getFileLen();
-          iovCnt_++;
+     const auto fileLen = response_.getFileLen();
+     if (fileLen > 0) {
+          iov_[1] = {response_.getFile(), fileLen};
+          ++iovCnt_;
      }
-     LOG_DEBUG("filesize:%zu, iovCnt:%d, toWrite:%d", response_.getFileLen(), iovCnt_, ToWriteBytes());
+     LOG_DEBUG("filesize:%zu, iovCnt:%d, toWrite:%d", fileLen, iovCnt_, ToWriteBytes());
 }
 ssize_t HttpConn::read(int* saveErrno){
-    if(isClose_||fd_<0){
-        *saveErrno=ECANCELED;
-        return -1;
-    }
     ssize_t len=0;
     ssize_t total=0;
     // 只有继续从 socket 读时才压紧残留数据，避免逐请求移动流水线中的后续报文。
@@ -466,7 +438,12 @@ ssize_t HttpConn::read(int* saveErrno){
            // 本轮缓冲区已满，返回上层解析和消费
            break;
         }
-        len=readBuff_.ReadFd(fd_,saveErrno);
+        const int fd = GetFd();
+        if (fd < 0) {
+            *saveErrno = ECANCELED;
+            return -1;
+        }
+        len=readBuff_.ReadFd(fd,saveErrno);
         if(len>0){
             total+=len;
             continue;
@@ -484,17 +461,18 @@ ssize_t HttpConn::read(int* saveErrno){
     return total;
 }
 // 对端可能在首次写入前已经关闭，只向调用者返回错误。
-ssize_t HttpConn::write(int* saveErrno){
-     if(isClose_||fd_<0){
-        *saveErrno=ECANCELED;
-        return -1;
-     }
+ssize_t HttpConn::write(int* saveErrno, int flags){
      msghdr message{};
      message.msg_iov = iov_;
      message.msg_iovlen = iovCnt_;
      ssize_t len=-1;
      do {
-        len=::sendmsg(fd_, &message, MSG_NOSIGNAL);
+        const int fd = GetFd();
+        if (fd < 0) {
+            *saveErrno = ECANCELED;
+            return -1;
+        }
+        len=::sendmsg(fd, &message, MSG_NOSIGNAL | flags);
         if (len<0) {
             //中断的时候继续，其他的直接返回
            if (errno==EINTR) {
@@ -576,7 +554,8 @@ bool HttpConn::get_download_inited(){
 }
 DownloadResult HttpConn::handle_response_write() {
     int error = 0;
-    const auto written = write(&error);
+    // 非空下载的响应头后紧接 sendfile，空文件需立即发送响应头。
+    const auto written = write(&error, d_file.get_content_length() ? MSG_MORE : 0);
     if (ToWriteBytes() == 0) {
         d_file.inited = false;
         return DownloadResult::Finished;
@@ -590,11 +569,11 @@ DownloadResult HttpConn::handle_response_write() {
 DownloadResult HttpConn::handle_down() {
     if (d_file.inited) {
         const auto opened = d_file.openfile();
-        if (opened != DownloadResult::Finished) {
+        if (opened != Download::OpenResult::Ready) {
             // 先生成响应，416 的 Content-Range 仍需要文件长度。
-            const bool rangeError = opened == DownloadResult::RangeError;
+            const bool rangeError = opened == Download::OpenResult::RangeError;
             makeResponse(rangeError ? responseResult::RangeError : responseResult::ServerError);
-            sta = rangeError ? actual_ProcessResult::RangeError : actual_ProcessResult::ServerError;
+            sta = actual_ProcessResult::responseOnly;
             d_file.init();
             return DownloadResult::NeedWrite;
         }
@@ -605,7 +584,7 @@ DownloadResult HttpConn::handle_down() {
             return headers;
         }
     }
-    const auto result = d_file.handle_down(fd_);
+    const auto result = d_file.handle_down(GetFd());
     if (result == DownloadResult::Finished) {
         d_file.init();
     }
@@ -637,21 +616,6 @@ bool HttpConn::handle_route(){
         }  
     return false;
 }
-// bool HttpConn::handle_share(){
-//     switch (sta) {
-//        case actual_ProcessResult::ShareCreate:
-//                     return handle_ShareCreate();
-//        case actual_ProcessResult::ShareAccess:
-//                     return handle_ShareAccess();
-//        case actual_ProcessResult::ShareVerify:
-//                     return handle_ShareVerify();
-//        case actual_ProcessResult::ShareDownload:
-//                     return handle_ShareDownload();
-//         case actual_ProcessResult::ShareLogin:
-//                     return handle_ShareLogin();
-//     }            
-//     return false;
-// }
 bool HttpConn::handle_ShareCreate(){
     size_t user_id=0;
     if (!versityToken(user_id)) {
@@ -781,50 +745,21 @@ bool HttpConn::handle_ShareCancel() {
     return true;
 }
 
-// bool HttpConn::handle_CloudData() {
-//     switch (sta) {
-//     case actual_ProcessResult::FileList:
-//         return handle_FileList();
-//     case actual_ProcessResult::FileDelete:
-//         return handle_FileDelete();
-//     case actual_ProcessResult::ShareList:
-//         return handle_ShareList();
-//     default:
-//         return false;
-//     }
-// }
-
 responseResult HttpConn::status_route(actual_ProcessResult& sta){
        switch (sta) {
-          case actual_ProcessResult::Download:
-                  return responseResult::Download;
-          case actual_ProcessResult::NeedAuth:
-                  return responseResult::Auth;
-          case actual_ProcessResult::Upload:
-                   return responseResult::Upload;
           case actual_ProcessResult::ShareCreate:
                   return responseResult::ShareCreate;
           case actual_ProcessResult::ShareAccess:
                  return responseResult::ShareAccess;
           case actual_ProcessResult::ShareVerify:
                  return responseResult::ShareVerify;
-          case actual_ProcessResult::ShareDownload:
-                return responseResult::ShareDownload;
            case actual_ProcessResult::ShareLogin:
                 return responseResult::ShareLogin;
-           case actual_ProcessResult::FileList:
-           case actual_ProcessResult::FileDelete:
-           case actual_ProcessResult::ShareList:
-           case actual_ProcessResult::Logout:
-           case actual_ProcessResult::ShareCancel:
-                return responseResult::Json;
-          // case actual_ProcessResult::responseOnly:不参与这个，它只做
-           case actual_ProcessResult::ServerError:
+          case actual_ProcessResult::Unauthorized:
+                return responseResult::Unauthorized;
+          default:
                 return responseResult::ServerError;
-             case actual_ProcessResult::Unauthorized:
-                return  responseResult::Unauthorized;
        }
-       return responseResult::ServerError;
 }
  actual_ProcessResult HttpConn::get_sta(){
      return sta;

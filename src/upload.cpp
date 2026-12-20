@@ -87,9 +87,6 @@ void UploadFile::init(){
   file_part_init();
 }
 void UploadFile::file_part_init(){
-   sta = {MultipartState::PartHeaders};
-  part_init=false;
-  has_part=false;
   ready_rece_data = false;
   writed_size = 0;
   fileds = {};
@@ -211,74 +208,58 @@ Upload UploadFile::upload_file(int file_fd, Buffer& readBuff_) {
 }
  //页缓存是内核维护的、可回写和可回收的中间缓冲。当磁盘跟不上时，
  // 内核会让 write() 变慢，从而把压力逐层传回网络端。因此即便 write() 后数据暂时还在内存中，整个上传依然是流式的。
-Upload UploadFile::handle_upload_file(Buffer& readBuff_){
-       const char CRLF[]="\r\n";
-       while (true ) {
-          if (sta==MultipartState::PartHeaders) {
-            const char* lineend=std::search(readBuff_.Peek(),readBuff_.BeginWriteConst(),CRLF,CRLF+2);
-               if (lineend==readBuff_.BeginWrite()) {
-                  return  Upload::NeedRead;
-               }
-              //最后一个/r/n和peek重合，因此为empty
-            std::string line(readBuff_.Peek(),lineend-readBuff_.Peek());
-            //把剩下2个去除
-            readBuff_.RetrieveUntil(lineend+2);
-            if (line.empty()||line == std::string_view(end_boundary).substr(2)) {
-                if (ready_rece_data) {
-                    sta=MultipartState::PartBody;
-                }
-               continue;
+Upload UploadFile::handle_upload_file(Buffer& readBuff_) {
+    constexpr std::string_view crlf = "\r\n";
+    while (true) {
+        // 只有分段头解析完毕并成功创建临时文件，才会带着 fd 续读正文。
+        while (file_fd < 0) {
+            const char* end = readBuff_.BeginWriteConst();
+            const char* lineend = std::search(readBuff_.Peek(), end, crlf.begin(), crlf.end());
+            if (lineend == end) {
+                return Upload::NeedRead;
             }
-          if (!ParseFileBody(line)) {
+            std::string line(readBuff_.Peek(), lineend - readBuff_.Peek());
+            readBuff_.RetrieveUntil(lineend + crlf.size());
+            if (line.empty() || line == std::string_view(end_boundary).substr(2)) {
+                if (!ready_rece_data) {
+                    continue;
+                }
+                parase_filed();
+                if (!init_fileds()) {
+                    return Upload::UploadError;
+                }
+            } else if (!ParseFileBody(line)) {
                 return Upload::UploadError;
             }
-            continue;
-         }
-         if (sta==MultipartState::PartBody) {
-           if (!part_init) {
-              parase_filed();
-              if (!init_fileds()) {
-                  return Upload::UploadError;
-              }
-              part_init=true;
-           }
+        }
 
-           const auto ret = upload_file(file_fd, readBuff_);
-           // 上传完毕
-           if (ret == Upload::ReadyWrite) {
-              sta=MultipartState::Finished;
-              continue;
-           }
-           return  ret;
-         }
-        if (sta==MultipartState::Finished) {
-          std::string hash_hex;
-          if (!finishHash(hash_hex)) {
-              return Upload::UploadError;
-          }
-          {
-              std::unique_lock lock(ObjectMutex(hash_hex), std::try_to_lock);
-              if (!lock) {
-                  publishWaiters.fetch_add(1, std::memory_order_relaxed);
-                  lock.lock();
-                  publishWaiters.fetch_sub(1, std::memory_order_relaxed);
-              }
-              const auto object = FileRouter::Instance().PrepareObject(hash_hex);
-              if (!object || !rename_file(*object)) {
-                  return Upload::UploadError;
-              }
-          }
-          if (has_part) {
-             file_part_init();
-             continue;
-          }
-          //结束的\r\n
-          readBuff_.Retrieve(2);
-          return Upload::ReadyWrite;
-         }
-
-       }
- }
+        const auto result = upload_file(file_fd, readBuff_);
+        if (result != Upload::ReadyWrite) {
+            return result;
+        }
+        std::string hash_hex;
+        if (!finishHash(hash_hex)) {
+            return Upload::UploadError;
+        }
+        {
+            std::unique_lock lock(ObjectMutex(hash_hex), std::try_to_lock);
+            if (!lock) {
+                publishWaiters.fetch_add(1, std::memory_order_relaxed);
+                lock.lock();
+                publishWaiters.fetch_sub(1, std::memory_order_relaxed);
+            }
+            const auto object = FileRouter::Instance().PrepareObject(hash_hex);
+            if (!object || !rename_file(*object)) {
+                return Upload::UploadError;
+            }
+        }
+        if (!has_part) {
+            readBuff_.Retrieve(crlf.size());
+            return Upload::ReadyWrite;
+        }
+        file_part_init();
+    }
+}
  bool UploadFile::init_fileds(){
     // A failed unlink leaves this part responsible for the old path.
     if (!temp_path.empty()) {

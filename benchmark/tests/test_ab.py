@@ -36,6 +36,13 @@ class PairTests(unittest.TestCase):
         self.assertEqual(len(plan), 20)
         self.assertTrue(all(s["workers"] <= 2 for s in plan))
 
+    def test_small_download_sizes(self):
+        with patch.object(sys, "argv", ["run_ab.py", "--cases", "download", "--sizes", "1,4096"]):
+            self.assertEqual([s["size"] for s in matrix(arguments())], [1, 1, 4096, 4096])
+        with patch.object(sys, "argv", ["run_ab.py", "--cases", "download", "range", "--sizes", "4096"]):
+            with patch.object(sys, "stderr"), self.assertRaises(SystemExit):
+                arguments()
+
     def test_contention_uses_independent_client_groups(self):
         with patch.object(sys, "argv", ["run_ab.py", "--cases", "contention", "--workers", "56",
                                        "--downloaders", "8", "--sizes", "524288"]):

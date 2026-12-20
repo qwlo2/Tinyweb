@@ -97,6 +97,16 @@ def run(base_url, cookie, root, mysql_socket, database):
         def delete(ident):
             return request("/file/delete", urlencode({"file_id": ident}).encode())[0]
         assert delete(file_id(duplicate)) == 200
+        # A duplicate followed by new content must start a fresh file and hash in the same request.
+        second = tag + "-second.bin"
+        body = (part(duplicate, data) + b"\r\n" + part(second, data + b"second")
+                + b"\r\n--TinywebRegressionBoundary--\r\n")
+        assert request("/file", body, content_type)[0] == 200
+        for filename, content in ((duplicate, data), (second, data + b"second")):
+            assert request("/file/" + filename) == (200, content)
+            assert delete(file_id(filename)) == 200
+        print("multipart duplicate and fresh file in one request passed")
+
         # Concurrent publications must each link exactly once while readers make progress.
         copies = [f"{tag}-copy-{i}.bin" for i in range(12)]
         gate = Barrier(16, timeout=10)

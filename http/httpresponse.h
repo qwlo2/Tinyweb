@@ -16,12 +16,10 @@ enum class responseResult{
         RangeError,//下载
        // DownloadError,
         Unauthorized,//未登录 / Session 失效401
-        NotFound,// 404
          ServerError,//500上传/下载服务器内部错误
          ShareCreate,//分享
          ShareAccess,
         ShareVerify,//验证提取码
-        ShareDownload,
         ShareLogin,
         Json
 };

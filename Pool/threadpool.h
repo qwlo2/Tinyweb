@@ -1,7 +1,6 @@
 #pragma  once
 #include "staticfilecache.h"
 #include "webserver.h"
-#include <atomic>
 #include <condition_variable>
 #include <fcntl.h>
 #include <functional>
@@ -18,7 +17,7 @@ class ThreadPool{
         std::condition_variable cv;
         std::queue<std::function<void()>> tasks, priorityTasks;
         bool nextPriority = true;
-         std::atomic<bool> Isclose{false};
+        bool closed = false;
       };
       std::shared_ptr<Pool>  pool_;
       std::vector<std::thread> threads;
@@ -33,9 +32,9 @@ class ThreadPool{
                          {
                              std::unique_lock<std::mutex> lock(pool->mutex_);
                              pool->cv.wait(lock, [pool]() {
-                                 return !pool->tasks.empty() || !pool->priorityTasks.empty() || pool->Isclose;
+                                 return !pool->tasks.empty() || !pool->priorityTasks.empty() || pool->closed;
                              });
-                             if (pool->Isclose) {
+                             if (pool->closed) {
                                  break;
                              }
                              // 两队都有任务时交替取出，避免连续下载饿死上传。
@@ -79,7 +78,7 @@ ThreadPool(ThreadPool&&) = default;
     void AddTask(F&& task, bool priority = false) {
         {
             std::lock_guard<std::mutex> locker(pool_->mutex_);
-            if (pool_->Isclose) {
+            if (pool_->closed) {
               return;
             }
             auto& queue = priority ? pool_->priorityTasks : pool_->tasks;
@@ -93,7 +92,7 @@ ThreadPool(ThreadPool&&) = default;
          if(static_cast<bool>(pool_)){
             {
                 std::lock_guard<std::mutex> locker(pool_->mutex_);
-                 pool_->Isclose=true;
+                 pool_->closed=true;
                   pool_->tasks={};
                   pool_->priorityTasks={};
             }

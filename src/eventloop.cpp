@@ -52,13 +52,9 @@ eventloop::~eventloop(){
   }
 }
 void eventloop::loop(){
-    int timeMs;
      while (!stopping) {
-         timeMs=-1;
-          if (timer) {
-              timeMs=timer->GetNextTick();
-          }
-          auto event=  ep->Wait(timeMs);
+          const int timeMs = timeoutMS > 0 ? timer->GetNextTick() : -1;
+          auto event = ep->Wait(timeMs);
          
           for (int i=0;i<event;++i) {
               int fd=ep->GetEventFd(i);
@@ -221,7 +217,6 @@ void eventloop::hadleDownload(int fd, const std::shared_ptr<HttpConn> conn) {
     ThreadPool::init_File()->AddTask([this, fd, conn] {
         switch (conn->handle_down()) {
         case DownloadResult::NeedWrite:
-        case DownloadResult::RangeError:
             rearm(fd, conn, EPOLLOUT);
             break;
         case DownloadResult::Finished:
@@ -374,42 +369,28 @@ bool eventloop::initsock(){
       }
     return true;
 }
- void eventloop::AddClient_(int fd, sockaddr_in addr){
-         assert(fd >= 0);
-        // httpcoon[fd]=std::make_shared<HttpConn>();
-        //改为httpconn后应该连接只需要清理资源，但不用重复创建资源
-         std::shared_ptr<HttpConn> conn;
-
-    auto it = httpcoon.find(fd);
-    //无论时新fd，或者复用，或者旧连接被使用，都删除定时器
-       timer->del_(fd);
-
-    // map 自己持有一个引用；use_count == 1 说明没有异步任务持有它
-    if (it != httpcoon.end() && it->second.use_count() == 1) {
-        conn = it->second;
-        conn->init(fd, addr);
-    } else {
+void eventloop::AddClient_(int fd, sockaddr_in addr) {
+    // 仅当连接由当前事件循环独占时复用。
+    auto& conn = httpcoon[fd];
+    if (conn.use_count() != 1) {
         conn = std::make_shared<HttpConn>();
-        conn->init(fd, addr);
-        httpcoon[fd] = conn;
-        //fd第一次被分发或者旧连接被使用
     }
+    conn->init(fd, addr);
     if (!ep->AddFd(fd, EPOLLIN | event)) {
         conn->Close();
         return;
     }
-        if (timeoutMS>0) {
-            //timer_->add(fd,timeoutMS_,std::bind(&WebServer::CloseConn_,this,&httpcoon[fd]));
-           std::weak_ptr<HttpConn> weakConn = conn;
-           timer->add(fd,timeoutMS,[this,fd,weakConn](){
-                auto conn = weakConn.lock();
-                if (isCurrentConnection(fd, conn)) {
-                    closeconn(fd);
-                }
-            });
-        }
-        LOG_INFO("Client[%d] in", conn->GetFd());
- }
+    if (timeoutMS > 0) {
+        std::weak_ptr<HttpConn> weakConn = conn;
+        timer->add(fd, timeoutMS, [this, fd, weakConn] {
+            auto current = weakConn.lock();
+            if (isCurrentConnection(fd, current)) {
+                closeconn(fd);
+            }
+        });
+    }
+    LOG_INFO("Client[%d] in", fd);
+}
  void eventloop::setdealconn(const std::function<void(int,sockaddr_in)>& cb){
     ac->setnewconnectioncallback(cb);
  }

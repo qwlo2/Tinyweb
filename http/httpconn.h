@@ -5,6 +5,7 @@
 #include "httprequest.h"
 #include "httpresponse.h"
 #include "upload.h"
+#include <atomic>
 #include <cstddef>
 #include <netinet/in.h>
 #include <string>
@@ -21,9 +22,8 @@ enum class ProcessResult {
 //将其整理为一种状态（如share）
 //然后通过sta在handle-share中进行处理对于的状态
 enum class actual_ProcessResult{
-     NeedAuth,
+    responseOnly,
     Logout,
-    Upload,
     Download,
      ShareCreate,//分享
     ShareCancel,
@@ -34,8 +34,6 @@ enum class actual_ProcessResult{
      FileList,
      FileDelete,
      ShareList,
-     responseOnly,
-     RangeError,
      Unauthorized,
      ServerError
 };
@@ -49,7 +47,7 @@ public:
 
     ssize_t read(int* saveErrno);
 
-    ssize_t write(int* saveErrno);
+    ssize_t write(int* saveErrno, int flags = 0);
 
     void Close(bool reuse = false);
 
@@ -114,10 +112,9 @@ public:
     actual_ProcessResult sta{};
 private:
    void Response_status_parse(responseResult& sta,std::string& path,int& code);
-    int fd_;
+    std::atomic<int> fd_{-1};
     struct  sockaddr_in addr_;
 
-    bool isClose_;
     bool keepAlive_;
     
     int iovCnt_;

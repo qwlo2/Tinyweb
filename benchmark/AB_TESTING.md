@@ -89,6 +89,10 @@ python3 benchmark/run_ab.py --profile full --cases keep close list --workers 1,1
 # 1、10、100 MiB 的文件读写
 python3 benchmark/run_ab.py --profile full --cases download unique duplicate --sizes 1048576,10485760,104857600 --workers 1,4 --count 32
 
+# 小文件长连接下载，before 为修改前保存的构建输入目录
+TMPDIR=/var/tmp python3 benchmark/run_ab.py --baseline-dir "$before" --profile full \
+  --cases download --sizes 1,4096 --workers 1,16 --rounds 3 --seconds 2 --warmup 1
+
 # 可选固定速率，要求 PATH 中有 wrk2
 python3 benchmark/run_ab.py --profile full --cases keep --workers 64 --rate 5000
 
@@ -96,7 +100,9 @@ python3 benchmark/run_ab.py --profile full --cases keep --workers 64 --rate 5000
 python3 benchmark/run_ab.py --baseline 626ff0f --profile full --cases mixed --workers 4 --count 400 --rounds 5
 ```
 
-`--sizes` 按字节传入，范围为 256 KiB 至 100 MiB。`--workers` 同时作用于选中的读和批次场景，批次的 count 至少等于并发度。检查 ulimit、临时端口、CPU 负载和磁盘空间后再提高并发。较小批次的 P99 只代表少量样本的上尾，正式分析请增加样本量。固定速率需先用闭环测量估算容量，选取两个版本都能达到的请求速率，再比较相同负载下的延迟。核对实际成功率和实际 QPS 是否达到目标。
+`--sizes` 按字节传入，单独运行 `download` 时允许 1 字节至 100 MiB。其他组合仍要求 256 KiB 至 100 MiB，以满足固定 Range 和上传批次的要求。小文件测试关注持久连接上连续下载的延迟。默认矩阵不变。
+
+`--workers` 同时作用于选中的读和批次场景，批次的 count 至少等于并发度。检查 ulimit、临时端口、CPU 负载和磁盘空间后再提高并发。较小批次的 P99 只代表少量样本的上尾，正式分析请增加样本量。固定速率需先用闭环测量估算容量，选取两个版本都能达到的请求速率，再比较相同负载下的延迟。核对实际成功率和实际 QPS 是否达到目标。
 
 ## 独立诊断
 

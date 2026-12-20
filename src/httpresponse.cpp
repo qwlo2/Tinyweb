@@ -1,7 +1,6 @@
 #include "httpresponse.h"
 #include "log.h"
 
-#include <cassert>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -69,7 +68,6 @@ HttpResponse::~HttpResponse() = default;
 
 void HttpResponse::Init(std::string_view srcDir, const std::string& path,
                         bool isKeepAlive, int code) {
-    assert(!srcDir.empty());
     UnmapFile();
     isKeepAlive_ = isKeepAlive;
     code_ = code;

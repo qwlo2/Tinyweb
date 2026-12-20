@@ -5,8 +5,7 @@
 enum class DownloadResult {
     Finished,
     NeedWrite,
-    Error,
-    RangeError
+    Error
 };
 class Download{
    private:
@@ -37,7 +36,8 @@ class Download{
           DownloadResult handle_down(int sockfd);
           size_t& get_userid();
           //打开文件
-          DownloadResult  openfile();
+          enum class OpenResult { Ready, RangeError, Error };
+          OpenResult openfile();
            bool inited{false};//用于第一次
 
           

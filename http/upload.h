@@ -21,11 +21,6 @@ struct FileListItem {
       std::string file_name;
       std::uint64_t file_size;
 };
-enum class MultipartState {
-    PartHeaders,
-    PartBody,
-    Finished,
-};
 class UploadFile{
     private:
         bool release_part();
@@ -36,11 +31,9 @@ class UploadFile{
         std::filesystem::path temp_path;
         int file_fd{-1};
         bool ready_rece_data{false};
-        bool part_init{false};
         bool has_part{false};
         std::unordered_map<std::string, std::string> fileds;
          std::list<std::string> file_filed;//字节流不一定每次都一定是kv成对出现
-        MultipartState sta={MultipartState::PartHeaders};
     public:
        static bool HasPublishWaiters();
        void init();
@@ -58,7 +51,6 @@ class UploadFile{
        Upload handle_upload_file(Buffer& readBuff_);
        //只要write到内核成功就可以，否则为失败，停止传输，返回文件重传
        Upload upload_file(int file_fd,Buffer& readBuff_);
-        MultipartState Parse_PartHeaders(const std::string& line);
         bool ParseFileBody(const std::string& line);
        //OpenSSL （https）增量 SHA-256，evp，增强验证包，md5/sha256是加密算法，
        bool init_fileds();

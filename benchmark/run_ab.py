@@ -59,8 +59,9 @@ def arguments():
         parser.error("strace writes temporary traces; use --seconds 10 --warmup 2 or shorter")
     if args.rate and (args.seconds < 20 or args.warmup < 10 or set(args.cases).difference(READ)):
         parser.error("wrk2 requires read-only cases, --seconds >=20 and --warmup >=10")
-    if args.sizes and (min(args.sizes) < 262144 or max(args.sizes) > 100 * MIB):
-        parser.error("sizes must be between 262144 and 104857600 bytes")
+    min_size = 1 if args.cases == ["download"] else 262144
+    if args.sizes and (min(args.sizes) < min_size or max(args.sizes) > 100 * MIB):
+        parser.error(f"sizes must be between {min_size} and 104857600 bytes")
     for values in (args.cases, args.workers, args.sizes):
         if values and len(set(values)) != len(values):
             parser.error("duplicate matrix entries")

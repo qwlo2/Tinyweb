@@ -52,38 +52,25 @@ bool Auth::HashPasswordArgon2id(const std::string& password, std::string& encode
     // 最终哈希值
     return true;
 }
- bool Auth::Auth_ar_and_SqlQuary(){
-    int ret=0;
-        if (islogin) {
-             if (!SqlQuary()) {
-                   return false;
-             }
-            return ar_hash_and_versity();
-        }
-             if (!ar_hash_and_versity()) {
-                  return false;
-             }
-             return  SqlQuary();
-        
- }
+bool Auth::Auth_ar_and_SqlQuary() {
+    if (username.empty() || password.empty()) {
+        return false;
+    }
+    if (islogin) {
+        return SqlQuary() && VerifyPasswordArgon2id(ar_hash_pwd, password);
+    }
+    return HashPasswordArgon2id(password, ar_hash_pwd) && SqlQuary();
+}
 //不用salt，会自动从encoded中解析，再把salt带入，看是否相同
 //数据库里面存储的是加密过后的，但不是直接将password用HashPasswordArgon2id加密然后比较
 //而是调用argon2id_verify解析加密的encoded，从提取参数，在加密进行比较
 bool Auth::VerifyPasswordArgon2id(const std::string& encoded, const std::string& password) {
-    //它会寻找起始位置不超过 pos 的最后一次匹配。、
-    //因此，用来检测开头，satrt——with
-    if(encoded.rfind("$argon2id$", 0) != 0) {
+    if (!encoded.starts_with("$argon2id$")) {
         return false;
     }
     return argon2id_verify(encoded.c_str(), password.data(), password.size()) == ARGON2_OK;
 }
 
-bool Auth::ar_hash_and_versity(){
-     if (islogin) {
-         return  VerifyPasswordArgon2id(ar_hash_pwd,password);
-     }
-    return  HashPasswordArgon2id(password,ar_hash_pwd);
-}
 bool Auth::SqlQuary(){
        if (WebServer::db=="LSM") {
            return  quary_lsm();
@@ -92,10 +79,6 @@ bool Auth::SqlQuary(){
         }
  }
  bool Auth::quary_mysql(){
-      if(username.empty() || password.empty()){
-        return false;
-    }
-
     auto sql = SqlConnPool::Instance()->GetConn();
     if(!sql){
         return false;
@@ -152,7 +135,7 @@ bool Auth::SqlQuary(){
             return false;
         }
         ar_hash_pwd.assign(password_buf, password_len);
-        return !ar_hash_pwd.empty();
+        return true;
     }
     //注册
     
@@ -180,9 +163,6 @@ bool Auth::SqlQuary(){
     return ok;
  }
  bool Auth::quary_lsm(){
-     if (username.empty() || password.empty()) {
-        return false;
-      }
         auto sql=lsmconnpool::Instance()->GetConn();
         if (!sql) {
            return false;
@@ -200,23 +180,13 @@ bool Auth::SqlQuary(){
                 LOG_ERROR("lsm rece  error");
                 return false;
             }
-           // auto ans=std::move(lsm::lsm_fecth_row(result));
-            //失败返回$-1，成功返回$n hashpassword
-            if (lsm::lsm_fecth_row(result)=="$-1") {
-                   return false;
+            // 失败返回 $-1，成功返回 $n 和密码哈希。
+            if (lsm::lsm_fecth_row(result) == "$-1") {
+                return false;
             }
-            ar_hash_pwd=std::move(lsm::lsm_fecth_row(result));
-            // if (!VerifyPasswordArgon2id(ans,pwd)) {
-            //     return false;
-            // }
-            return  !ar_hash_pwd.empty();
-        }else {
-            // std::string encoded;
-            //   bool ret= HashPasswordArgon2id(pwd,encoded);
-            //   if (!ret) {
-            //     LOG_ERROR(" HashPasswordArgon2id error");
-            //      return false;
-            //   } 
+            ar_hash_pwd = lsm::lsm_fecth_row(result);
+            return true;
+        } else {
         bool  ret =lsm::lsm_put(sql.get(),{"HSETNX","user",username,ar_hash_pwd});
             if (!ret) {
                 LOG_ERROR("lsm quary error");
