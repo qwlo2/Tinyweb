@@ -31,12 +31,5 @@ class Auth{
     bool Auth_ar_and_SqlQuary();
     
     void init();
-    void setUsername(std::string& name);
-    void setPasaword(std::string& word);
-    void setAr_hash_pwd(std::string& pwd);
-    void setIslogin(bool& islogin_);
-     std::string& getUsername();
-    std::string& getPasaword();
-   std::string& getAr_hash_pwd();
-    bool& getIslogin();
+    void setCredentials(std::string name, std::string word, bool login);
 };

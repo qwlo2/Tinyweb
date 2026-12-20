@@ -33,6 +33,7 @@ def arguments():
     baseline.add_argument("--baseline-dir", type=Path, help="trusted pre-change source snapshot")
     parser.add_argument("--cases", nargs="+", choices=READ + BATCH + ("contention",), default=READ + BATCH)
     parser.add_argument("--downloaders", type=int, default=4, help="extra download clients for contention")
+    parser.add_argument("--list-rows", type=int, default=1, help="files returned per list request")
     parser.add_argument("--workers", type=parse_positive_int_list)
     parser.add_argument("--sizes", type=parse_positive_int_list, help="payload bytes, comma separated")
     parser.add_argument("--rounds", type=int)
@@ -55,6 +56,8 @@ def arguments():
             parser.error(f"{name} must be positive")
     if args.jobs < 1 or args.downloaders < 1 or args.rate < 0:
         parser.error("jobs and downloaders must be positive and rate non-negative")
+    if not 1 <= args.list_rows <= 10000:
+        parser.error("list-rows must be between 1 and 10000")
     if args.mode == "strace" and args.seconds + args.warmup > 30:
         parser.error("strace writes temporary traces; use --seconds 10 --warmup 2 or shorter")
     if args.rate and (args.seconds < 20 or args.warmup < 10 or set(args.cases).difference(READ)):
@@ -140,7 +143,7 @@ def verify_objects(sock, root, case, count):
         SELECT o.content_hash,o.storage_path,o.file_size,o.ref_count,COUNT(f.file_id)
         FROM object o LEFT JOIN file f ON f.object_id=o.object_id GROUP BY o.object_id;
     """).splitlines()
-    expected = {"unique": count, "slow_upload": count, "duplicate": count + 1, "mixed": 0,
+    expected = {"unique": count, "slow_upload": count, "duplicate": count + 1, "mixed": 0, "list": count,
                 "keep": 0, "close": 0}.get(case, 1)
     total = 0
     for row in rows:
@@ -168,7 +171,7 @@ def trial(args, spec, pid, root, port, out, sock):
     case, workers, size = spec["case"], spec["workers"], spec["size"]
     users = min(workers, 4) if case in ("duplicate", "mixed") else 1
     workload = "duplicate" if case == "contention" else case
-    cookies, payload, path = prepare(port, workload, users, size, root)
+    cookies, payload, path = prepare(port, workload, users, size, root, sock, args.list_rows)
 
     def load(warm):
         if case in READ:
@@ -255,7 +258,8 @@ def run(args, plan, result, meta, tmp):
                 row = trial(args, spec, pid, root, port, out, sock)
                 if not row["failed_requests"] and row["successful_requests"]:
                     workload = "duplicate" if spec["case"] == "contention" else spec["case"]
-                    verify_objects(sock, root, workload, row.get("upload_count", args.count) + spec["workers"])
+                    count = args.list_rows if workload == "list" else row.get("upload_count", args.count) + spec["workers"]
+                    verify_objects(sock, root, workload, count)
                 with (result / "runs.jsonl").open("a") as stream:
                     stream.write(json.dumps(row) + "\n")
                 if row["failed_requests"] or not row["successful_requests"]:

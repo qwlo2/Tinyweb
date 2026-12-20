@@ -1,5 +1,19 @@
 # Tinyweb 优化交接
 
+## 2026-12-20 LT 下载短写与大目录列表
+
+基线为 `d4ab867`，优化后构建输入摘要 `5b1d2c1aa9c4`。修复了 LT 模式下下载响应头短写后提前断开的问题。文件和分享列表改为直接追加转义内容，万条目录的服务器 CPU 时间下降约 17% 至 22%。默认线程池、数据库配置、文件持久化及 FD 生命周期不变。FD 复用窗口按要求暂缓。原始测试报告仅保存在本机，见 [explain.md](explain.md) 末节。
+
+```bash
+TMPDIR=/var/tmp python3 benchmark/check_lt_download.py
+TMPDIR=/var/tmp python3 benchmark/run_ab.py --profile full --baseline d4ab867 --cases list --list-rows 10000 --workers 4,16 --sizes 262144 --rounds 4 --seconds 3 --warmup 1
+TMPDIR=/var/tmp python3 benchmark/run_ab.py --profile full --baseline d4ab867 --cases list mixed unique duplicate contention download --workers 16 --sizes 262144 --count 768 --rounds 3 --seconds 2 --warmup 1
+TMPDIR=/var/tmp python3 benchmark/run_ab.py --profile full --baseline d4ab867 --cases unique duplicate --workers 16 --sizes 262144 --count 1536 --rounds 4 --seconds 2 --warmup 1
+TMPDIR=/var/tmp python3 benchmark/run_ab.py --profile full --baseline d4ab867 --cases download --workers 16 --sizes 262144 --rounds 4 --seconds 4 --warmup 1
+```
+
+大目录测试复用了同一物理对象，尚未评估不同对象的真实大目录、云端或长稳表现。后续若有实际慢查询样本，优先检查 MySQL 查询和取回结果耗时。
+
 ## 2026-12-20 小文件下载
 
 保留原有 17 个未提交文件的修改。改动前工作区快照 `d1f6528fe9d5`，下载头发送改动后 `1178ed302f3c`。保持原线程数、数据库连接数与文件持久化。新增小文件下载压测支持，详见 [explain.md](explain.md) 和 [A/B 说明](benchmark/AB_TESTING.md)。本机私有快照与报告由 Git 忽略。以下命令在本轮结束时的工作区执行。

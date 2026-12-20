@@ -79,9 +79,8 @@ void HttpResponse::Init(std::string_view srcDir, const std::string& path,
 void HttpResponse::set_filed(std::string name, std::string value) {
     fileds.emplace(std::move(name), std::move(value));
 }
- std::string HttpResponse::get_filed(const std::string& name){
-    const auto it = fileds.find(name);
-    return it == fileds.end() ? std::string{} : it->second;
+const std::string& HttpResponse::get_filed(const std::string& name) const {
+    return fileds.at(name);
 }
 void HttpResponse::UnmapFile() {
     file_.reset();
@@ -119,10 +118,8 @@ void HttpResponse::LoadFile_() {
         code_ = result.status == StaticFileStatus::Forbidden ? 403
             : result.status == StaticFileStatus::NotFound ? 404 : 500;
     }
-    if (auto it = CODE_PATH.find(code_); it != CODE_PATH.end()) {
-        fullPath_.resize(rootLength_);
-        fullPath_ += it->second;
-    }
+    fullPath_.resize(rootLength_);
+    fullPath_ += CODE_PATH.at(code_);
     file_ = cache.Get(fullPath_).file;
 }
 
@@ -139,12 +136,11 @@ void HttpResponse::AddHeader_(Buffer& buff, responseResult sta) {
         buff.Append(fileds["cookie"]);
         buff.Append("; Path=/; HttpOnly;  SameSite=Lax\r\n");
     }
-    if (auto it = fileds.find("clear_session"); it != fileds.end() && it->second == "true") {
+    if (fileds.contains("clear_session")) {
         buff.Append("Set-Cookie: session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax\r\n");
     }
     if (sta == responseResult::Download) {
-        buff.Append("Content-Type: application/octet-stream\r\n");
-        AppendHeader(buff, "Accept-Ranges:", fileds["Accept-Ranges"]);
+        buff.Append("Content-Type: application/octet-stream\r\nAccept-Ranges:bytes\r\n");
     } else if (sta == responseResult::Json) {
         buff.Append("Content-Type: application/json; charset=utf-8\r\n");
     } else {

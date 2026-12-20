@@ -13,10 +13,6 @@
 #include "download.h"
 #include "log.h"
 
-const std::unordered_map<std::string,int >   HttpRequest::DEFAULT_HTML_TAG{
-         {"/register.html",0} ,{"/login.html",1}
-};
- 
 void HttpRequest::Init(){
     state_=PARSE_STATE::REQUEST_LINE;
     method_=HttpMethod::UNKNOWN;
@@ -316,26 +312,11 @@ void HttpRequest::ParsePath_(){
         path_ = "/index.html";
     }
 }
- void HttpRequest::paraAuth(Auth& authuser){
- if(route_==RouteType::NeedAuth){
-          //ParseFromUrlencoded_();
-              int tag=DEFAULT_HTML_TAG.find(path_)->second;
-              LOG_DEBUG("Tag:%d",tag);
-               bool islogin_=tag == 1;
-                authuser.setIslogin(islogin_);
-                authuser.setUsername(post_["username"]);
-                authuser.setPasaword(post_["password"]);
-                path_="/error.html";
-      }
-    if (route_==RouteType::ShareLogin) {
-              LOG_DEBUG("share Login");
-               bool islogin_= 1;
-                authuser.setIslogin(islogin_);
-                authuser.setUsername(post_["username"]);
-                authuser.setPasaword(post_["password"]);
-                path_="/error.html";
-    }
- }
+void HttpRequest::paraAuth(Auth& authuser) {
+    // 只有注册、普通登录和分享登录会进入这里。
+    authuser.setCredentials(GetPost("username"), GetPost("password"), path_ != "/register.html");
+}
+
 void HttpRequest::para_up_File(UploadFile& filer) {
     filer.set_boundary(header_["boundary"]);
 }

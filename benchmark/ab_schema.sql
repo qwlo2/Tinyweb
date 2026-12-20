@@ -27,5 +27,6 @@ CREATE TABLE share (
     share_token VARCHAR(128) NOT NULL UNIQUE,
     code_hash CHAR(64),
     expire_time DATETIME,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     INDEX (file_id)
 ) ENGINE=InnoDB;

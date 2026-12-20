@@ -12,7 +12,7 @@ from http.cookies import SimpleCookie
 from threading import Barrier, Event
 from urllib.parse import urlencode
 
-from ab_env import HOST, ROOT
+from ab_env import HOST, ROOT, query
 from run_benchmark import make_lua_script, parse_wrk_output, percentile
 
 MIB = 1024 ** 2
@@ -129,7 +129,9 @@ def check_file_bindings(port, cookie):
                 request(conn, "/file/delete", owner, [form])
             if json.loads(request(conn, "/file", owner)[0])["files"]:
                 raise ValueError("stale file list after deletion")
-        request(conn, "/logout", other, body=[])
+        _, headers = request(conn, "/logout", other, body=[])
+        if "Max-Age=0" not in headers.get("Set-Cookie", ""):
+            raise ValueError("退出登录未清除 Cookie")
         request(conn, "/file", other, status=401)
         request(conn, "/file", cookie)
     finally:
@@ -145,11 +147,32 @@ def check_share(port, cookie):
         form = b"filename=shared.bin&code=false&expire_time=null"
         _, headers = request(conn, "/share", cookie, [form])
         path = "/share/" + headers["Share-Token"]
+        password = secrets.token_hex(12)
+        for route in ("/register.html", "/login.html", path + "/login"):
+            for name, pwd in (("", password), ("checkuser", ""), ("checkuser", password)):
+                form = urlencode({"username": name, "password": pwd}).encode()
+                valid = bool(name and pwd)
+                _, fields = request(conn, route, body=[form], status=200 if valid else 401)
+                if ("Set-Cookie" in fields) != valid:
+                    raise ValueError(f"{route} 登录状态不匹配")
+        wrong = urlencode({"username": "checkuser", "password": password + "x"}).encode()
+        request(conn, "/login.html", body=[wrong], status=401)
         request(conn, path, cookie)
         if request(conn, path + "/download", cookie)[0] != data:
             raise ValueError("分享下载内容不一致")
+        _, protected = request(conn, "/share", cookie, [b"filename=shared.bin&code=true&expire_time=1"])
+        shares = json.loads(request(conn, "/share", cookie)[0])["shares"]
+        expected = {headers["Share-Token"]: False, protected["Share-Token"]: True}
+        if len(shares) != 2 or {s["share_token"]: s["has_code"] for s in shares} != expected:
+            raise ValueError("分享列表的令牌或提取码状态不匹配")
+        for share in shares:
+            if (share["file_name"] != "shared.bin" or not share["created_at"]
+                    or (share["expire_time"] is not None) != share["has_code"]):
+                raise ValueError("分享列表的文件名或日期不匹配")
         item, = json.loads(request(conn, "/file", cookie)[0])["files"]
         request(conn, "/file/delete", cookie, [urlencode({"file_id": item["file_id"]}).encode()])
+        if json.loads(request(conn, "/share", cookie)[0])["shares"]:
+            raise ValueError("删除文件后分享列表未清空")
     finally:
         conn.close()
 
@@ -185,7 +208,7 @@ def check_transfer_boundaries(port, cookie):
         conn.close()
 
 
-def prepare(port, case, users, size, work):
+def prepare(port, case, users, size, work, sock, list_rows):
     cookies = [register(port, i) for i in range(users)]
     payload = (bytes(range(256)) * ((size + 255) // 256))[:size]
     path = "/index.html"
@@ -208,8 +231,18 @@ def prepare(port, case, users, size, work):
                     raise ValueError("Range 响应不匹配")
             if case == "list":
                 path = "/file"
+                # One real object, multiple directory entries in the private test database.
+                names = ["seed.bin"] + [f'项目资料-第"{i:05d}"份-archive.bin' for i in range(1, list_rows)]
+                if list_rows > 1:
+                    values = ",".join(f"(@uid,0x{name.encode().hex()},@oid)" for name in names[1:])
+                    query(sock, f"""USE tinyweb;
+                        SELECT user_id, object_id INTO @uid, @oid FROM file;
+                        INSERT INTO file(user_id,file_name,object_id) VALUES {values};
+                        UPDATE object SET ref_count={list_rows} WHERE object_id=@oid;""")
                 files = json.loads(request(conn, path, cookies[0])[0])["files"]
-                if len(files) != 1 or files[0]["file_name"] != "seed.bin":
+                if len(files) != list_rows or any(
+                        item != {"file_id": i, "file_name": name, "file_size": size}
+                        for i, (item, name) in enumerate(zip(reversed(files), names), 1)):
                     raise ValueError("预置文件列表不匹配")
     finally:
         conn.close()

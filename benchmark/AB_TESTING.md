@@ -15,6 +15,9 @@ python3 -m unittest discover -s benchmark/tests -v
 
 # 10 个场景 × 2 个版本，验证端到端流程
 python3 benchmark/run_ab.py --profile smoke
+
+# 临时副本使用 LT，限制下载响应头每次写入 17 字节
+TMPDIR=/var/tmp python3 benchmark/check_lt_download.py
 ```
 
 每次运行会打印独立的 `benchmark/results/<时间戳>-<随机标识>/`。先查看 `report.md` 的状态及完成轮数，再查看 `manifest.json` 和对应日志。非零退出时保留已完成轮次。中断请向主进程发送 Ctrl+C 或 SIGTERM，等待子进程退出。不要用 SIGKILL 中止清理。
@@ -33,7 +36,7 @@ python3 benchmark/run_ab.py --profile smoke
 |---|---|---|
 | keep | wrk 持久连接 GET /index.html | 事件唤醒、CPU、静态页 QPS |
 | close | 同页面，显式 Connection close | 建连和关闭开销、客户端端口耗尽 |
-| list | 已登录用户有一个文件，GET /file | 会话与数据库查询 |
+| list | 已登录用户 GET /file，默认一个文件 | 会话、数据库查询及列表序列化 |
 | download | GET /file/seed.bin | sendfile、响应吞吐量 |
 | range | 每次读取字节 131072 至 262143 | 206、Content-Range 和 128 KiB 切片 |
 | unique | 每个请求更换正文前缀及文件名 | 新对象写入、同步、分片创建 |
@@ -45,6 +48,15 @@ python3 benchmark/run_ab.py --profile smoke
 前五项使用 wrk 按时间运行。wrk 请求前单独检查静态页及相应业务响应，下载比对原文，Range 检查 206、范围和字节。测量阶段统计 wrk 报告的 socket 错误和非 2xx/3xx 响应，不逐包校验正文。后五项使用 Python 线程与持久连接，按固定操作数运行，每个工作线程先做一次预热。新内容预热使用独立前缀。每轮负载结束后再核对对象键、文件 SHA-256、长度、引用数、对象总数及临时文件残留。
 
 mixed 的速率单位是事务/秒，其他为成功请求/秒。wrk 的 MiB/s 包含响应头，批次按成功业务载荷计算，mixed 包含上传和下载两个方向。限速场景有意包含客户端等待时间，适合比较资源占用。CPU 以单核为 100%，采样范围仅为 Tinyweb 进程，另记客户端 CPU。RSS 每 100 ms 采样，可能漏掉瞬时峰值。过短批次的 CPU 时间可能小于系统时钟粒度，此时留空。
+
+### 大目录列表
+
+`--list-rows` 指定 list 场景中一个账号的文件数，范围 1 至 10000，默认为 1。先通过 HTTP 上传 seed.bin，再在本轮隔离库内插入指向同一对象的文件记录并更新引用数。附加文件名含中文与双引号。计时前解析 JSON，逐项核对 ID 降序、文件名和长度。计时后验证引用数、摘要和临时目录。该场景模拟去重后的大目录，未覆盖大量独立对象的随机读取。
+
+```bash
+TMPDIR=/var/tmp python3 benchmark/run_ab.py --baseline d4ab867 --profile full \
+  --cases list --list-rows 10000 --workers 4,16 --rounds 4 --seconds 3 --warmup 1
+```
 
 ### 同哈希上传与独立下载
 

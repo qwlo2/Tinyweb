@@ -8,6 +8,8 @@
 #include <array>
 #include <fstream>
 #include <mysql/mysql.h>
+#include <string_view>
+#include <utility>
 
 
 //生成salt
@@ -78,90 +80,47 @@ bool Auth::SqlQuary(){
            return  quary_mysql();
         }
  }
- bool Auth::quary_mysql(){
+bool Auth::quary_mysql() {
     auto sql = SqlConnPool::Instance()->GetConn();
-    if(!sql){
+    if (!sql) {
         return false;
     }
-    //绑定string
-   auto bind_string = [](MYSQL_BIND& bind, const std::string& value,
-                          unsigned long& len) {
-        std::memset(&bind, 0, sizeof(bind));
-        len = static_cast<unsigned long>(value.size());
-        bind.buffer_type = MYSQL_TYPE_STRING;
-        bind.buffer = const_cast<char*>(value.data());
-        bind.buffer_length = len;
-        bind.length = &len;
-    };
-   //预处理语句初始化
-    auto prepare_stmt = [&](const char* query) -> MYSQL_STMT* {
-        MYSQL_STMT* stmt = mysql_stmt_init(sql.get());
-        if(!stmt){
-            return nullptr;
-        }
-        if(mysql_stmt_prepare(stmt, query, static_cast<unsigned long>(std::strlen(query)))){
-            mysql_stmt_close(stmt);
-            return nullptr;
-        }
-        return stmt;
-    };
-    //登录
-     if (islogin) {
-        const char* query = "SELECT password FROM user WHERE username=? LIMIT 1";
-        SqlConnPool::Connection::Statement stmt(prepare_stmt(query), mysql_stmt_close);
-        if (!stmt) {
-            return false;
-        }
-
-        MYSQL_BIND params[1];
-        unsigned long name_len = 0;
-        bind_string(params[0], username, name_len);
-
-        if (mysql_stmt_bind_param(stmt.get(), params) != 0 ||
-            mysql_stmt_execute(stmt.get()) != 0) {
-            return false;
-        }
-
-        char password_buf[ARGON2_ENCODED_LEN] = {};
-        unsigned long password_len = 0;
-        MYSQL_BIND result[1]{};
-        result[0].buffer_type = MYSQL_TYPE_STRING;
-        result[0].buffer = password_buf;
-        result[0].buffer_length = sizeof(password_buf) - 1;
-        result[0].length = &password_len;
-
-        if (mysql_stmt_bind_result(stmt.get(), result) != 0 ||
-            mysql_stmt_fetch(stmt.get()) != 0 || password_len >= sizeof(password_buf)) {
-            return false;
-        }
-        ar_hash_pwd.assign(password_buf, password_len);
+    const std::string_view query = islogin
+        ? "SELECT password FROM user WHERE username=? LIMIT 1"
+        : "INSERT INTO user(username, password) VALUES(?, ?)";
+    SqlConnPool::Connection::Statement stmt(mysql_stmt_init(sql.get()), mysql_stmt_close);
+    MYSQL_BIND params[2]{};
+    params[0].buffer_type = MYSQL_TYPE_STRING;
+    params[0].buffer = username.data();
+    params[0].buffer_length = username.size();
+    if (!islogin) {
+        params[1].buffer_type = MYSQL_TYPE_STRING;
+        params[1].buffer = ar_hash_pwd.data();
+        params[1].buffer_length = ar_hash_pwd.size();
+    }
+    if (!stmt || mysql_stmt_prepare(stmt.get(), query.data(), query.size()) != 0 ||
+        mysql_stmt_bind_param(stmt.get(), params) != 0 || mysql_stmt_execute(stmt.get()) != 0) {
+        return false;
+    }
+    if (!islogin) {
         return true;
     }
-    //注册
-    
-    //注册的加密从authuser中获取
-    // std::string encoded_hash;
-    // if(!HashPasswordArgon2id(pwd, encoded_hash)){
-    //     return false;
-    // }
 
-    const char* query = "INSERT INTO user(username, password) VALUES(?, ?)";
-    MYSQL_STMT* stmt = prepare_stmt(query);
-    if(!stmt){
+    char password_buf[ARGON2_ENCODED_LEN]{};
+    unsigned long password_len = 0;
+    MYSQL_BIND result{};
+    result.buffer_type = MYSQL_TYPE_STRING;
+    result.buffer = password_buf;
+    result.buffer_length = sizeof(password_buf) - 1;
+    result.length = &password_len;
+    if (mysql_stmt_bind_result(stmt.get(), &result) != 0 ||
+        mysql_stmt_fetch(stmt.get()) != 0 || password_len >= sizeof(password_buf)) {
         return false;
     }
+    ar_hash_pwd.assign(password_buf, password_len);
+    return true;
+}
 
-    MYSQL_BIND params[2];
-    unsigned long name_len = 0;
-    unsigned long hash_len = 0;
-    bind_string(params[0],username, name_len);
-    bind_string(params[1], ar_hash_pwd, hash_len);
-
-    bool ok = !mysql_stmt_bind_param(stmt, params) && !mysql_stmt_execute(stmt);
-    mysql_stmt_close(stmt);
-    //返回注册是否成功
-    return ok;
- }
  bool Auth::quary_lsm(){
         auto sql=lsmconnpool::Instance()->GetConn();
         if (!sql) {
@@ -212,27 +171,9 @@ bool Auth::SqlQuary(){
         ar_hash_pwd={};
         islogin=false;
     }
-    void Auth::setUsername(std::string& name){
-          username=name;
-    }
-    void Auth::setPasaword(std::string& word){
-         password=word;
-    }
-    void Auth::setAr_hash_pwd(std::string& pwd){
-         ar_hash_pwd=pwd;
-    }
-    void Auth::setIslogin(bool& islogin_){
-         islogin=islogin_;
-    }
-     std::string& Auth::getUsername(){
-        return   username;
-    }
-    std::string& Auth::getPasaword(){
-        return password;
-    }
-   std::string& Auth::getAr_hash_pwd(){
-        return ar_hash_pwd;
-    }
-    bool& Auth::getIslogin(){
-       return  islogin;
-    }
+
+void Auth::setCredentials(std::string name, std::string word, bool login) {
+    username = std::move(name);
+    password = std::move(word);
+    islogin = login;
+}

@@ -38,7 +38,7 @@ public:
      
 
     void set_filed(std::string name, std::string value);
-    std::string get_filed(const std::string& name);
+    const std::string& get_filed(const std::string& name) const;
 private:
     void AddHeader_(Buffer& buff, responseResult sta);
     void AddContent_(Buffer& buff, responseResult sta);

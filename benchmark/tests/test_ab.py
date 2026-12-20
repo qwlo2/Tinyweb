@@ -36,6 +36,16 @@ class PairTests(unittest.TestCase):
         self.assertEqual(len(plan), 20)
         self.assertTrue(all(s["workers"] <= 2 for s in plan))
 
+    def test_list_rows(self):
+        with patch.object(sys, "argv", ["run_ab.py"]):
+            self.assertEqual(arguments().list_rows, 1)
+        with patch.object(sys, "argv", ["run_ab.py", "--cases", "list", "--list-rows", "10000"]):
+            self.assertEqual(arguments().list_rows, 10000)
+        for value in ("0", "10001"):
+            with patch.object(sys, "argv", ["run_ab.py", "--list-rows", value]):
+                with patch.object(sys, "stderr"), self.assertRaises(SystemExit):
+                    arguments()
+
     def test_small_download_sizes(self):
         with patch.object(sys, "argv", ["run_ab.py", "--cases", "download", "--sizes", "1,4096"]):
             self.assertEqual([s["size"] for s in matrix(arguments())], [1, 1, 4096, 4096])

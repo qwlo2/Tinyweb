@@ -126,7 +126,6 @@ private:
     size_t headerCount_;
     bool hasContentLength_;
 
-    static const std::unordered_map<std::string, int> DEFAULT_HTML_TAG;//根据html找对应的业务
     static int ConverHex(char ch);
     
     //根据method_，path_取得路由

@@ -165,7 +165,6 @@ int main(int argc, char** argv) {
         output.RetrieveAll();
         response.Init(BENCH_RESOURCES, emptyPath, true, 206);
         response.set_filed("filename", "seed.bin");
-        response.set_filed("Accept-Ranges", "bytes");
         response.set_filed("Content-Range", "bytes 131072-262143/262144");
         response.set_filed("Content-Length: ", "131072");
         response.MakeResponse(output, responseResult::Download);

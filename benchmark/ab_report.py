@@ -53,6 +53,8 @@ def report(result):
              f"基线 {meta['baseline']}，工作区输入摘要 {meta.get('B', '未生成')}。",
              f"本次记录 {len(rows)} 轮，计划 {meta['planned']} 轮。",
              "原始值见 runs.jsonl 和各轮目录。mixed 按完整事务计，其他场景按请求计。", ""]
+    if "list" in meta.get("cases", []):
+        lines += [f"list 每次返回 {meta.get('list_rows', 1)} 条记录。", ""]
     if "contention" in meta.get("cases", []):
         lines += [f"contention 的并发列仅计上传，另有 {meta['downloaders']} 个独立下载客户端。"
                   "分项速率和 P99 分开比较，tmp_peak 和 fd_peak 是采样峰值。", ""]

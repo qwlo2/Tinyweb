@@ -30,60 +30,64 @@
 #include <utility>
 
 namespace {
-std::string JsonEscape(std::string_view value) {
+void AppendJsonString(std::string& json, std::string_view value) {
     constexpr char HEX[] = "0123456789abcdef";
-    std::string escaped;
-    escaped.reserve(value.size());
+    json.push_back('"');
     for (const unsigned char ch : value) {
         switch (ch) {
         case '"':
-            escaped += "\\\"";
+            json += "\\\"";
             break;
         case '\\':
-            escaped += "\\\\";
+            json += "\\\\";
             break;
         case '\b':
-            escaped += "\\b";
+            json += "\\b";
             break;
         case '\f':
-            escaped += "\\f";
+            json += "\\f";
             break;
         case '\n':
-            escaped += "\\n";
+            json += "\\n";
             break;
         case '\r':
-            escaped += "\\r";
+            json += "\\r";
             break;
         case '\t':
-            escaped += "\\t";
+            json += "\\t";
             break;
         default:
             if (ch <= 0x1f) {
-                escaped += "\\u00";
-                escaped.push_back(HEX[(ch >> 4) & 0x0f]);
-                escaped.push_back(HEX[ch & 0x0f]);
+                json += "\\u00";
+                json.push_back(HEX[(ch >> 4) & 0x0f]);
+                json.push_back(HEX[ch & 0x0f]);
             } else {
-                escaped.push_back(static_cast<char>(ch));
+                json.push_back(static_cast<char>(ch));
             }
         }
     }
-    return escaped;
+    json.push_back('"');
 }
 
 std::string MakeFilesJson(const std::vector<FileListItem>& files) {
-    std::string json = "{\"files\":[";
-    bool first = true;
-    for (const auto& file_item : files) {
-        if (!first) {
+    std::string json = R"({"files":[)";
+    // 每条固定字段和两个最多 20 位的整数约占 80 字节，转义额外所需的空间由 string 扩展。
+    size_t capacity = json.size() + 2;
+    for (const auto& file : files) {
+        capacity += 80 + file.file_name.size();
+    }
+    json.reserve(capacity);
+    for (size_t i = 0; i < files.size(); ++i) {
+        const auto& file = files[i];
+        if (i != 0) {
             json.push_back(',');
         }
-        first = false;
-        json += "{\"file_id\":";
-        json += std::to_string(file_item.file_id);
-        json += ",\"file_name\":\"";
-        json += JsonEscape(file_item.file_name);
-        json += "\",\"file_size\":";
-        json += std::to_string(file_item.file_size);
+        json += R"({"file_id":)";
+        json += std::to_string(file.file_id);
+        json += R"(,"file_name":)";
+        AppendJsonString(json, file.file_name);
+        json += R"(,"file_size":)";
+        json += std::to_string(file.file_size);
         json += '}';
     }
     json += "]}";
@@ -91,25 +95,27 @@ std::string MakeFilesJson(const std::vector<FileListItem>& files) {
 }
 
 std::string MakeSharesJson(const std::vector<ShareListItem>& shares) {
-    std::string json = "{\"shares\":[";
-    bool first = true;
-    for (const auto& share_item : shares) {
-        if (!first) {
+    std::string json = R"({"shares":[)";
+    for (size_t i = 0; i < shares.size(); ++i) {
+        const auto& share = shares[i];
+        if (i != 0) {
             json.push_back(',');
         }
-        first = false;
-        json += "{\"file_name\":\"" + JsonEscape(share_item.file_name) +
-                "\",\"share_token\":\"" +
-                JsonEscape(share_item.share_token) + "\",\"has_code\":" +
-                (share_item.has_code ? "true" : "false") +
-                ",\"expire_time\":";
-        if (share_item.expire_time) {
-            json += "\"" + JsonEscape(*share_item.expire_time) + "\"";
+        json += R"({"file_name":)";
+        AppendJsonString(json, share.file_name);
+        json += R"(,"share_token":)";
+        AppendJsonString(json, share.share_token);
+        json += R"(,"has_code":)";
+        json += share.has_code ? "true" : "false";
+        json += R"(,"expire_time":)";
+        if (share.expire_time) {
+            AppendJsonString(json, *share.expire_time);
         } else {
             json += "null";
         }
-        json += ",\"created_at\":\"" + JsonEscape(share_item.created_at) +
-                "\"}";
+        json += R"(,"created_at":)";
+        AppendJsonString(json, share.created_at);
+        json += '}';
     }
     json += "]}";
     return json;
@@ -208,30 +214,20 @@ ProcessResult HttpConn::process(){
          return ProcessResult::Upload;
      }
      sta = actual_ProcessResult::responseOnly;
-     auto result = request_.parse(readBuff_);
-     responseResult ret;
-    switch (result) {
-     case ParseResult::Incomplete:
-        return  ProcessResult::NeedRead;
+    switch (request_.parse(readBuff_)) {
+        case ParseResult::Incomplete:
+            return ProcessResult::NeedRead;
+        case ParseResult::BadRequest:
+            makeResponse(responseResult::BadRequest);
+            return ProcessResult::ReadyWrite;
+        case ParseResult::PayloadTooLarge:
+            makeResponse(responseResult::PayloadTooLarge);
+            return ProcessResult::ReadyWrite;
+        case ParseResult::Complete:
+            break;
+    }
 
-     case ParseResult::BadRequest:
-       ret = responseResult::BadRequest;
-       break;
-
-     case ParseResult::PayloadTooLarge:
-       ret = responseResult::PayloadTooLarge;
-       break;
-
-     case ParseResult::Complete:
-       ret=responseResult::Complete;
-       break;
-     }
-    if (result != ParseResult::Complete) {
-       makeResponse(ret);
-       return  ProcessResult::ReadyWrite;
-   }
-
-
+    auto ret = responseResult::Complete;
     switch (request_.route()) {
         case RouteType::NeedAuth:
             return ProcessResult::NeedAuth;
@@ -331,10 +327,7 @@ ProcessResult HttpConn::process(){
            path="/upload_success.html";
             //粘包，不 readBuff_.RetrieveAll();
             break;
-       case responseResult::Auth:
-             path="/welcome.html";
-            //粘包，不 readBuff_.RetrieveAll();
-            break;
+        case responseResult::Auth:
         case responseResult::ShareCreate:
             path="/welcome.html";
             break;
@@ -394,7 +387,6 @@ void HttpConn::makeResponse(responseResult  sta){
     response_.Init(srcDir, path, keepAlive_, code);
     if (sta==responseResult::Download) {
       response_.set_filed("filename", d_file.get_filename());
-       response_.set_filed("Accept-Ranges", "bytes");
 
        if (d_file.get_range_valid()) {
             response_.set_filed("Content-Range",
@@ -560,7 +552,7 @@ DownloadResult HttpConn::handle_response_write() {
         d_file.inited = false;
         return DownloadResult::Finished;
     }
-    if (written < 0 && (error == EWOULDBLOCK || error == EAGAIN)) {
+    if (written > 0 || error == EWOULDBLOCK || error == EAGAIN) {
         return DownloadResult::NeedWrite;
     }
     return DownloadResult::Error;
